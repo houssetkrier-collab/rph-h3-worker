@@ -1,5 +1,13 @@
 # RP-Hub + H3 视频 Worker
 
+[![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC%20BY--NC%204.0-red.svg)](LICENSE) ![NonCommercial](https://img.shields.io/badge/%E7%A6%81%E6%AD%A2%E5%95%86%E7%94%A8-NonCommercial%20Only-crimson)
+
+> [!IMPORTANT]
+> **【项目来源与非商用声明】**
+> - **原版前端来源**：本 Worker 反向代理的原版角色扮演前端来自 **[STA1N156/RP-Hub](https://github.com/STA1N156/RP-Hub)**，版权归原作者 **STA1N156** 所有；本项目在此基础上增加了 Cloudflare Worker 代理、H3 视频面板、R2 存片与对话模型分镜功能。
+> - **同系列整合版**：如使用带云同步和 R2 图库的魔改版，可查看基于 **[cy-2-u/rp](https://github.com/cy-2-u/rp)** 开发的 Fork：**[houssetkrier-collab/rp](https://github.com/houssetkrier-collab/rp)**。
+> - **开源协议（严禁商用）**：本项目严格遵循 **[CC BY-NC 4.0（署名-非商业性使用 4.0 国际许可协议）](LICENSE)**。**必须署名，并明确禁止任何形式的商业化使用（包括收费服务、付费打包售卖、广告盈利等）。**
+
 这个 Cloudflare Worker 代理 RP-Hub，在首页注入适配手机的 H3 视频面板，并通过同源接口处理任务、素材和视频播放。绑定私有 R2 后，可在 H3 成片过期后继续播放和下载。
 
 ## 安装与部署
