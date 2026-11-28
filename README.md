@@ -47,4 +47,10 @@ pnpm test
 pnpm run deploy:dry
 ```
 
-上游 RP-Hub 作者为 STA1N156。此项目增加了 Worker 代理和 H3 视频面板。详见 [RP-Hub 源码](https://github.com/STA1N156/RP-Hub)和 [CC BY-NC 4.0 许可](https://github.com/STA1N156/RP-Hub/blob/main/LICENSE)。
+## 来源与协议
+
+- **原版前端来源**：本 Worker 反向代理的原版角色扮演前端来自 [STA1N156/RP-Hub](https://github.com/STA1N156/RP-Hub)，版权归原作者 STA1N156 所有；本项目在此基础上增加了 Cloudflare Worker 代理、H3 视频面板、R2 存片与对话模型分镜功能。
+- **同系列整合版**：如果你使用带云同步和 R2 图库的魔改版，可直接查看基于 [cy-2-u/rp](https://github.com/cy-2-u/rp) 开发的 Fork：[houssetkrier-collab/rp](https://github.com/houssetkrier-collab/rp)。
+- **开源协议（禁止商用）**：本项目遵循 **[CC BY-NC 4.0（知识共享 署名-非商业性使用 4.0 国际许可协议）](LICENSE)**。
+  - **必须署名**：分发或二次修改时请保留原作者与上游仓库链接，并标明所作修改。
+  - **禁止商业用途**：明确禁止任何形式的商业化使用（包括但不限于作为收费服务提供、打包进付费产品售卖、植入广告盈利等）。
