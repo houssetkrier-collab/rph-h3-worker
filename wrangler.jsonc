@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rph-h3-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "UPSTREAM_ORIGIN": "https://sta1n156.github.io",
+    "UPSTREAM_BASE_PATH": "/RP-Hub",
+    "H3_BASE_URL": "https://h3.coolhs.com"
+  }
+  // 启用 R2 永久存片时取消下面注释，并先执行: npx wrangler r2 bucket create rph-h3-media
+  // ,"r2_buckets": [
+  //   {
+  //     "binding": "H3_MEDIA",
+  //     "bucket_name": "rph-h3-media"
+  //   }
+  // ]
+}

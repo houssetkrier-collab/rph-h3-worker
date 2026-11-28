@@ -1,0 +1,349 @@
+import { fetchH3Media, H3ApiError, isMediaType, mediaContentType } from "./h3-client.ts";
+import type { Env, H3UpstreamJob, StoredJobMeta } from "./types.ts";
+
+export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
+export const MAX_POSTER_BYTES = 16 * 1024 * 1024;
+const MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MiB (>= R2 5 MiB min part size)
+
+export function r2VideoKey(h3JobId: number): string {
+  return `h3/jobs/${h3JobId}/video.mp4`;
+}
+
+export function r2PosterKey(h3JobId: number): string {
+  return `h3/jobs/${h3JobId}/poster.webp`;
+}
+
+export function r2MetaKey(h3JobId: number): string {
+  return `h3/jobs/${h3JobId}/meta.json`;
+}
+
+export interface ParsedByteRange {
+  start: number;
+  end: number;
+  length: number;
+}
+
+/**
+ * Parse a single HTTP Range header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+ * Returns:
+ * - `null` if no Range header was sent
+ * - `"invalid"` if the header is malformed or unsatisfiable (caller should return 416)
+ * - `{ start, end, length }` for a valid inclusive byte range
+ */
+export function parseSingleByteRange(
+  rangeHeader: string | null,
+  totalSize: number,
+): ParsedByteRange | "invalid" | null {
+  if (rangeHeader === null) return null;
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return "invalid";
+
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return "invalid";
+  const spec = trimmed.slice(6).trim();
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) return "invalid";
+
+  const [, startRaw, endRaw] = match;
+  if (!startRaw && !endRaw) return "invalid";
+
+  let start: number;
+  let end: number;
+
+  if (!startRaw && endRaw) {
+    // Suffix range: bytes=-500
+    const suffixLength = Number(endRaw);
+    if (suffixLength <= 0) return "invalid";
+    start = Math.max(0, totalSize - suffixLength);
+    end = totalSize - 1;
+  } else {
+    start = Number(startRaw);
+    end = endRaw ? Number(endRaw) : totalSize - 1;
+    if (start >= totalSize) {
+      return "invalid";
+    }
+    if (end >= totalSize) end = totalSize - 1;
+    if (end < start) return "invalid";
+  }
+
+  return { start, end, length: end - start + 1 };
+}
+
+async function putStreamToR2Multipart(
+  bucket: R2Bucket,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  contentType: string,
+  maxBytes: number,
+): Promise<void> {
+  const reader = stream.getReader();
+  let upload: R2MultipartUpload | undefined;
+  const uploadedParts: R2UploadedPart[] = [];
+  const part = new Uint8Array(MULTIPART_CHUNK_BYTES);
+  let pendingSize = 0;
+  let totalBytes = 0;
+  let partNumber = 1;
+
+  const flushPart = async () => {
+    if (pendingSize === 0) return;
+    upload ??= await bucket.createMultipartUpload(key, { httpMetadata: { contentType } });
+    const uploaded = await upload.uploadPart(partNumber++, part.subarray(0, pendingSize));
+    pendingSize = 0;
+    uploadedParts.push(uploaded);
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        throw new H3ApiError(413, "media_too_large", "媒体体积超出持久化上限");
+      }
+      for (let offset = 0; offset < value.byteLength;) {
+        const size = Math.min(value.byteLength - offset, part.byteLength - pendingSize);
+        part.set(value.subarray(offset, offset + size), pendingSize);
+        pendingSize += size;
+        offset += size;
+        if (pendingSize === part.byteLength) await flushPart();
+      }
+    }
+
+    if (!totalBytes) throw new H3ApiError(502, "empty_media", "H3 返回的媒体为空");
+    if (!upload) {
+      await bucket.put(key, part.subarray(0, pendingSize), { httpMetadata: { contentType } });
+      return;
+    }
+
+    await flushPart();
+    await upload.complete(uploadedParts);
+  } catch (error) {
+    await upload?.abort().catch(() => undefined);
+    throw error;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function putMediaResponseToR2(
+  bucket: R2Bucket,
+  key: string,
+  response: Response,
+  kind: "video" | "poster",
+  maxBytes: number,
+): Promise<void> {
+  const rawType = response.headers.get("content-type");
+  const contentType = mediaContentType(kind, rawType);
+  const declaredRaw = response.headers.get("content-length");
+  const declared = declaredRaw ? Number(declaredRaw) : NaN;
+
+  if (response.status !== 200 || !response.body || !isMediaType(kind, rawType)) {
+    await response.body?.cancel();
+    throw new H3ApiError(502, "invalid_media", "H3 返回的媒体格式无效");
+  }
+  const encoded = response.headers.get("Content-Encoding");
+  if (!encoded && Number.isSafeInteger(declared) && declared > 0) {
+    if (declared > maxBytes) {
+      await response.body.cancel();
+      throw new H3ApiError(413, "media_too_large", "媒体体积超出持久化上限");
+    }
+    await bucket.put(key, response.body, {
+      httpMetadata: { contentType },
+    });
+    return;
+  }
+
+  await putStreamToR2Multipart(bucket, key, response.body, contentType, maxBytes);
+}
+
+export async function isJobDeletedFromR2(bucket: R2Bucket, h3JobId: number): Promise<boolean> {
+  return (await bucket.head(r2MetaKey(h3JobId)))?.customMetadata?.deleted === "1";
+}
+
+export async function isJobPersistedInR2(bucket: R2Bucket, h3JobId: number): Promise<boolean> {
+  const [video, meta] = await Promise.all([bucket.head(r2VideoKey(h3JobId)), bucket.head(r2MetaKey(h3JobId))]);
+  return Boolean(video?.size && meta && meta.customMetadata?.deleted !== "1");
+}
+
+export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Promise<StoredJobMeta | null> {
+  const obj = await bucket.get(r2MetaKey(h3JobId));
+  if (!obj || obj.customMetadata?.deleted === "1" || obj.size > 8192) {
+    await obj?.body.cancel();
+    return null;
+  }
+  try {
+    const meta = await obj.json<StoredJobMeta>();
+    return meta?.h3JobId === h3JobId ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function persistH3JobToR2(
+  env: Env,
+  baseUrl: string,
+  cardCode: string,
+  job: Pick<H3UpstreamJob, "id" | "preset" | "workflow_id" | "prompt" | "width" | "height" | "seconds" | "has_poster" | "created_at">,
+): Promise<StoredJobMeta | null> {
+  const bucket = env.H3_MEDIA;
+  if (!bucket) return null;
+
+  const videoKey = r2VideoKey(job.id);
+  const posterKey = r2PosterKey(job.id);
+  const metaKey = r2MetaKey(job.id);
+  const deleted = () => new H3ApiError(404, "job_deleted", "任务已删除");
+  if (await isJobDeletedFromR2(bucket, job.id)) throw deleted();
+
+  // Skip if video already exists in R2
+  const existingVideo = await bucket.head(videoKey);
+  if (!existingVideo?.size) {
+    const videoRes = await fetchH3Media(baseUrl, cardCode, job.id, "video", true);
+    await putMediaResponseToR2(bucket, videoKey, videoRes, "video", MAX_VIDEO_BYTES);
+  }
+
+  let hasSavedPoster = false;
+  if (job.has_poster) {
+    const existingPoster = await bucket.head(posterKey);
+    if (existingPoster) {
+      hasSavedPoster = true;
+    } else {
+      try {
+        const posterRes = await fetchH3Media(baseUrl, cardCode, job.id, "poster");
+        await putMediaResponseToR2(bucket, posterKey, posterRes, "poster", MAX_POSTER_BYTES);
+        hasSavedPoster = true;
+      } catch {
+        // Poster failure should not fail video persistence
+      }
+    }
+  }
+
+  const meta: StoredJobMeta = {
+    h3JobId: job.id,
+    preset: job.preset || job.workflow_id || "standard",
+    prompt: (job.prompt || "").slice(0, 2000),
+    width: job.width ?? null,
+    height: job.height ?? null,
+    seconds: job.seconds ?? null,
+    hasPoster: hasSavedPoster,
+    videoKey,
+    posterKey: hasSavedPoster ? posterKey : null,
+    createdAt: job.created_at || new Date().toISOString(),
+    persistedAt: new Date().toISOString(),
+  };
+
+  const published = await bucket.put(metaKey, JSON.stringify(meta), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    onlyIf: { etagDoesNotMatch: "*" },
+  });
+  if (published) return meta;
+  if (await isJobDeletedFromR2(bucket, job.id)) {
+    await bucket.delete([videoKey, posterKey]);
+    throw deleted();
+  }
+  return await readJobMetaFromR2(bucket, job.id) ?? meta;
+}
+
+export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: number): Promise<void> {
+  // A tombstone also prevents an in-flight auto-save from republishing a deleted job.
+  await bucket.put(r2MetaKey(h3JobId), "", { customMetadata: { deleted: "1" } });
+  await bucket.delete([r2VideoKey(h3JobId), r2PosterKey(h3JobId)]);
+}
+
+export async function listR2Library(bucket: R2Bucket, limit = 30): Promise<StoredJobMeta[]> {
+  const metas: StoredJobMeta[] = [];
+  let cursor: string | undefined;
+  const metaKeys: string[] = [];
+
+  // Scan keys under h3/jobs/ to gather meta.json files (bounded to prevent runaway listing)
+  for (let page = 0; page < 5; page++) {
+    const listed = await bucket.list({
+      prefix: "h3/jobs/",
+      cursor,
+      limit: 500,
+    });
+    for (const item of listed.objects) {
+      if (/^h3\/jobs\/[1-9]\d*\/meta\.json$/.test(item.key) && item.size > 0) {
+        metaKeys.push(item.key);
+      }
+    }
+    if (!listed.truncated || !listed.cursor) break;
+    cursor = listed.cursor;
+  }
+
+  // Sort by numeric jobId descending so newest jobs come first
+  metaKeys.sort((a, b) => {
+    const idA = Number(/^h3\/jobs\/(\d+)\/meta\.json$/.exec(a)?.[1] ?? "0");
+    const idB = Number(/^h3\/jobs\/(\d+)\/meta\.json$/.exec(b)?.[1] ?? "0");
+    return idB - idA;
+  });
+
+  const sliced = metaKeys.slice(0, limit);
+  const loaded = await Promise.all(sliced.map((key) => readJobMetaFromR2(bucket, Number(key.split("/")[2]))));
+
+  for (const item of loaded) {
+    if (item) metas.push(item);
+  }
+  return metas;
+}
+
+export async function serveR2Media(
+  request: Request,
+  bucket: R2Bucket,
+  h3JobId: number,
+  kind: "video" | "poster",
+  download: boolean,
+): Promise<Response | null> {
+  const key = kind === "poster" ? r2PosterKey(h3JobId) : r2VideoKey(h3JobId);
+  if (await isJobDeletedFromR2(bucket, h3JobId)) {
+    throw new H3ApiError(404, "job_deleted", "任务已删除");
+  }
+  const range = request.method === "GET" ? request.headers.get("Range") : null;
+  const ifRange = request.headers.get("If-Range");
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const head = await bucket.head(key);
+    if (!head) return null;
+    const totalSize = head.size;
+    const modified = head.uploaded?.toUTCString();
+    const contentType = mediaContentType(kind, head.httpMetadata?.contentType);
+    const headers = new Headers({
+      "Content-Type": contentType,
+      "Accept-Ranges": "bytes",
+      ETag: head.httpEtag,
+      "Cache-Control": "private, no-store",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (modified) headers.set("Last-Modified", modified);
+    if (download) {
+      const extension = kind === "video" ? "mp4" : contentType.split("/")[1].replace(/^jpeg$/, "jpg");
+      headers.set("Content-Disposition", 'attachment; filename="rph-h3-' + h3JobId + "." + extension + '"');
+    }
+
+    // RFC 7233 requires ignoring Range on HEAD and unknown range units.
+    // The Worker serves single ranges and falls back to a full response for valid lists.
+    const single = range && /^bytes=/i.test(range) &&
+      !/^bytes=(?:\s*(?:\d+-\d*|-\d+)\s*,)+\s*(?:\d+-\d*|-\d+)\s*$/i.test(range) &&
+      (ifRange === null || ifRange === head.httpEtag || ifRange === modified);
+    const parsed = single ? parseSingleByteRange(range, totalSize) : null;
+    if (parsed === "invalid") {
+      headers.set("Content-Range", "bytes */" + totalSize);
+      return new Response(null, { status: 416, headers });
+    }
+    headers.set("Content-Length", String(parsed?.length ?? totalSize));
+    if (parsed) {
+      headers.set("Content-Range", "bytes " + parsed.start + "-" + parsed.end + "/" + totalSize);
+    }
+    if (request.method === "HEAD") return new Response(null, { headers });
+
+    const object = await bucket.get(key, {
+      onlyIf: { etagMatches: head.etag },
+      range: parsed ? { offset: parsed.start, length: parsed.length } : undefined,
+    });
+    if (!object) return null;
+    if ("body" in object) return new Response(object.body, { status: parsed ? 206 : 200, headers });
+    // The object was replaced between head and get. Re-evaluate the range against the new size.
+  }
+  throw new H3ApiError(503, "media_changed", "媒体正在更新，请稍后重试");
+}

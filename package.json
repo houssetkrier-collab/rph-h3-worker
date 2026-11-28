@@ -1,0 +1,19 @@
+{
+  "name": "rph-h3-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:dry": "wrangler deploy --dry-run",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "jsdom": "27.4.0",
+    "typescript": "^5.8.2",
+    "wrangler": "^4.169.0"
+  }
+}

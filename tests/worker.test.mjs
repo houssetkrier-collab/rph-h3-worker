@@ -1,0 +1,892 @@
+import assert from "node:assert/strict";
+import { timingSafeEqual } from "node:crypto";
+import { test } from "node:test";
+
+import { JSDOM } from "jsdom";
+
+import { ADDON_JS, ADDON_VERSION } from "../src/addon-script.ts";
+import {
+  AUTH_COOKIE_NAME, constantTimeEqual, readCookieValue, signAuthSessionToken, verifyAuthSessionToken,
+} from "../src/auth.ts";
+import { H3_UPLOAD_MAX_BYTES } from "../src/h3-client.ts";
+import worker from "../src/index.ts";
+import { buildUpstreamUrl, isMainHtmlPath, rewriteUpstreamLocation } from "../src/proxy.ts";
+import { parseSingleByteRange, r2MetaKey, r2PosterKey, r2VideoKey, serveR2Media } from "../src/r2-store.ts";
+
+// Workers exposes this native primitive on SubtleCrypto. Node exposes it on node:crypto.
+crypto.subtle.timingSafeEqual = timingSafeEqual;
+
+const origin = "https://worker.example";
+const api = "/__h3/api";
+const env = { ACCESS_TOKEN: "pass + phrase", H3_CARD_CODE: "card-secret-123" };
+const id = 42;
+const mediaPath = "/__h3/media/" + id;
+const bytes = new TextEncoder().encode("0123456789");
+
+function req(path, init) {
+  return new Request(origin + path, init);
+}
+
+function jsonBody(value) {
+  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) };
+}
+
+const chatEndpoint = "https://chat.example/gateway/v1/chat/completions";
+const chatKey = "browser-chat-key-123";
+const chatSettings = { apiUrl: " https://chat.example/gateway/// ", apiKey: chatKey, model: "current-chat", fastModel: "fast-chat" };
+const portrait = {
+  name: "standard_portrait", label: "15 秒竖屏", defaultSeconds: 15, width: 768, height: 1344,
+  available: true, inputKind: "text", maxImages: 7,
+};
+const landscape = {
+  ...portrait, name: "plus_30", label: "30 秒横屏", defaultSeconds: 30, width: 1184, height: 672,
+};
+
+function message(content, { avatar = "", className = "centered-message-shell" } = {}) {
+  return '<div class="' + className + '">' + avatar + '<div class="bubble-column"><div class="msg-bubble-glass">' +
+    content + '</div><div class="message-action-bar"></div></div></div>';
+}
+
+function chatReply(content) {
+  return Response.json({ choices: [{ message: { content } }] });
+}
+
+async function openAddon(t, { html = "", settings = chatSettings, fetchChat, setup, preference } = {}) {
+  const dom = new JSDOM(html, { url: origin, runScripts: "outside-only" });
+  const { window } = dom;
+  t.after(() => window.close());
+  const calls = [];
+  const storageReads = [];
+  if (settings !== null) {
+    window.RPHubStorage = {
+      async getStoredValue(key) {
+        storageReads.push(key);
+        return settings;
+      },
+    };
+  }
+  if (preference) window.localStorage.setItem("rph-h3-compile-model", preference);
+  window.IntersectionObserver = class { disconnect() {} };
+  window.matchMedia = () => ({ matches: true });
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
+  window.fetch = async (url, init = {}) => {
+    const path = new URL(url, origin).pathname;
+    calls.push({ url, path, init });
+    if (path === api + "/status") return Response.json({ authenticated: true, cardConfigured: true });
+    if (path === api + "/presets") return Response.json({ presets: [portrait, landscape] });
+    if (path === api + "/uploads") return Response.json({ ref: "uploaded-image" });
+    if (path === api + "/jobs") return Response.json({ job: { id, status: "done" } });
+    return fetchChat(url, init);
+  };
+  setup?.(window);
+  window.eval(ADDON_JS);
+  const ui = window.document.getElementById("rph-h3-addon-root").shadowRoot;
+  const $ = (selector) => ui.querySelector(selector);
+  $(".trigger").click();
+  await settleAddon();
+  assert.equal($("#preset").value, portrait.name);
+  return {
+    $, ui, window, calls, storageReads,
+    clickMessage(selector) {
+      window.document.querySelector(selector + " [data-rph-h3-btn]").shadowRoot.querySelector("button").click();
+    },
+  };
+}
+
+const settleAddon = () => new Promise((resolve) => setImmediate(resolve));
+
+function withAuth(init = {}) {
+  const headers = new Headers(init.headers);
+  headers.set("X-Access-Token", env.ACCESS_TOKEN);
+  return { ...init, headers };
+}
+
+function makeContext() {
+  return {
+    pending: [],
+    waitUntil(promise) { this.pending.push(promise); },
+  };
+}
+
+function makeBucket() {
+  const records = new Map();
+  let tag = 0;
+  const reads = [];
+  const parts = [];
+  return {
+    reads,
+    parts,
+    async head(key) { return records.get(key)?.meta ?? null; },
+    async get(key, options) {
+      reads.push({ key, options });
+      const record = records.get(key);
+      if (!record) return null;
+      if (options?.onlyIf?.etagMatches && record.meta.etag !== options.onlyIf.etagMatches) return record.meta;
+      const { offset, length } = options?.range ?? { offset: 0, length: record.bytes.length };
+      const body = new Response(record.bytes.slice(offset, offset + length));
+      return { ...record.meta, body: body.body, json: () => body.json() };
+    },
+    async put(key, value, options) {
+      if (options?.onlyIf?.etagDoesNotMatch === "*" && records.has(key)) return null;
+      const data = new Uint8Array(await new Response(value).arrayBuffer());
+      const etag = String(++tag);
+      const meta = {
+        key, size: data.length, etag, httpEtag: '"' + etag + '"',
+        httpMetadata: options?.httpMetadata, customMetadata: options?.customMetadata,
+        uploaded: new Date("2026-10-01T00:00:00Z"),
+      };
+      records.set(key, { bytes: data, meta });
+      return meta;
+    },
+    async list({ prefix } = {}) {
+      return {
+        objects: Array.from(records.values(), ({ meta }) => meta).filter((meta) => meta.key.startsWith(prefix ?? "")),
+        truncated: false,
+      };
+    },
+    async delete(keys) { for (const key of [keys].flat()) records.delete(key); },
+    async createMultipartUpload(key, options) {
+      const bucket = this;
+      const chunks = [];
+      return {
+        async uploadPart(partNumber, chunk) {
+          chunks[partNumber - 1] = chunk.slice();
+          parts.push(chunk.byteLength);
+          return { partNumber, etag: String(partNumber) };
+        },
+        async complete() { return bucket.put(key, new Blob(chunks), options); },
+        async abort() {},
+      };
+    },
+  };
+}
+
+async function seedBucket(bucket) {
+  const meta = {
+    h3JobId: id, preset: "standard_portrait", prompt: "海边日落", width: 768, height: 1344, seconds: 15,
+    hasPoster: false, videoKey: r2VideoKey(id), posterKey: null,
+    createdAt: "2026-10-01T00:00:00Z", persistedAt: "2026-10-01T00:01:00Z",
+  };
+  await bucket.put(r2VideoKey(id), bytes, { httpMetadata: { contentType: "video/mp4" } });
+  await bucket.put(r2MetaKey(id), JSON.stringify(meta));
+  return meta;
+}
+
+test("the addon is valid classic JavaScript", () => {
+  assert.doesNotThrow(() => new Function(ADDON_JS));
+  assert.equal(ADDON_VERSION, "1.1.0");
+  assert.match(ADDON_JS, /rph-h3-addon-root/);
+});
+
+test("message composer excludes thinking, includes message images, and offers the shell avatar", async (t) => {
+  const html = message(
+    '<div class="message-content-wrapper has-user-images">' +
+    '<div class="native-thinking-wrapper"><div class="timeline-thinking-detail markdown-body">私密推理' +
+    '<div class="generated-image-card"><img src="/thinking.png"></div></div></div>' +
+    '<img src="/attachment.png"><div class="markdown-body">她推开门。<img src="/inline.png"></div>' +
+    '<div class="markdown-body">灯光照进走廊。<div class="generated-image-card"><img src="/scene.png"></div>' +
+    '<img src="/attachment.png"></div></div>',
+    { avatar: '<div class="msg-avatar"><img src="/avatar.png"></div>' },
+  ) + message('<div class="markdown-body">她走到窗边。</div>', { avatar: '<img class="msg-avatar" src="/next-avatar.png">' });
+  const { $, ui, window, clickMessage } = await openAddon(t, { html });
+  const chips = () => Array.from(ui.querySelectorAll("[data-mention]"), (chip) => chip.textContent);
+  const refs = () => Array.from(ui.querySelectorAll("#refs img"), (img) => [img.getAttribute("src"), img.alt]);
+  assert.equal($("#mentions").hidden, true);
+  assert.deepEqual(chips(), []);
+  assert.equal(window.document.querySelector(".native-thinking-wrapper [data-rph-h3-btn]"), null);
+
+  clickMessage(".centered-message-shell:first-child .message-action-bar");
+  assert.equal($("#prompt").value, "她推开门。\n\n灯光照进走廊。");
+  assert.deepEqual(refs(), [
+    [origin + "/attachment.png", "图片1 消息图"], [origin + "/inline.png", "图片2 消息图"],
+    [origin + "/scene.png", "图片3 插图"],
+  ]);
+  assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3"]);
+  assert.equal($("#mentions").hidden, false);
+  assert.equal($("#add-avatar").hidden, false);
+  $("#add-avatar").click();
+  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片4 角色头像"]);
+  assert.equal($("#add-avatar").hidden, true);
+  assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3", "@图片4"]);
+  const prompt = $("#prompt");
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  $('[data-mention="@图片4"]').click();
+  assert.equal(prompt.value, "她推开门。\n\n灯光照进走廊。 @图片4 ");
+  $("#refs .remove").click();
+  assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3"]);
+  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片3 角色头像"]);
+
+  clickMessage(".centered-message-shell:nth-child(2) .message-action-bar");
+  assert.deepEqual(refs(), [[origin + "/next-avatar.png", "图片1 角色头像"]]);
+  assert.equal($("#add-avatar").hidden, true);
+  $("#refs .remove").click();
+  assert.deepEqual(refs(), []);
+  assert.deepEqual(chips(), []);
+  assert.equal($("#mentions").hidden, true);
+});
+
+test("image-card compilation uses the selected preset, story, context and chat models directly", async (t) => {
+  const row = (index, content) => '<div data-chat-index="' + index + '">' + message(content) + "</div>";
+  const html = row(0, '<div class="markdown-body">第三条以前的消息</div>') +
+    row(1, '<div class="markdown-body">前情一' + "风".repeat(405) + "截断标记</div>") +
+    row(2, '<div class="native-thinking-wrapper"><div class="markdown-body">上一条推理</div></div>' +
+      '<div class="markdown-body">前情二</div>') +
+    row(3, '<div class="native-thinking-wrapper"><div class="markdown-body">本条推理</div></div>' +
+      '<div class="markdown-body">雨停了。她抬头望向天台。</div>' +
+      '<div class="generated-image-card"><img src="https://images.example/card.png"></div>' +
+      '<div class="markdown-body"><img src="https://images.example/other.png"></div>');
+  const settings = { customApiUrl: chatSettings.apiUrl, apiProviderId: "configured",
+    apiProviderKeys: { configured: " " + chatKey + " " }, qualityModel: " current-chat ", fastModel: " fast-chat " };
+  const outputs = [
+    chatReply("<think>私密推理</think>\n\x60\x60\x60text\n“@图片1 雨后逆光，她抬头望向天台。”\n\x60\x60\x60"),
+    chatReply([
+      { type: "reasoning", text: "推理字段" },
+      { type: "text", text: "<cot>忽略这段</cot>@图片1 沿栏杆缓慢推进，" },
+      { type: "output_text", text: "她呼吸平稳。<THINK>尾部推理</THINK>" },
+    ]),
+    chatReply("@图片1 低机位对准天台。"),
+  ];
+  const { $, ui, window, clickMessage, calls, storageReads } = await openAddon(t, {
+    html, settings,
+    fetchChat(url) { assert.equal(url, chatEndpoint); return outputs.shift(); },
+  });
+  clickMessage(".generated-image-card");
+  assert.equal($("#prompt").value, "@图片1 ");
+  assert.deepEqual(Array.from(ui.querySelectorAll("#refs img"), (img) => img.alt), ["图片1 插图"]);
+  $("#generate").click();
+  assert.match($("#notice").textContent, /至少输入 2 个字.*AI 生成分镜/);
+  assert.equal(ui.activeElement, $("#prompt"));
+  assert.equal(calls.some(({ path }) => path.endsWith("/uploads") || path.endsWith("/jobs")), false);
+
+  $("#preset").value = landscape.name;
+  $("#preset").dispatchEvent(new window.Event("change"));
+  $("#compile").click();
+  assert.equal($("#compile").textContent, "停止生成");
+  await settleAddon();
+  assert.equal($("#prompt").value, "@图片1 雨后逆光，她抬头望向天台。");
+  assert.equal($("#undo-compile").hidden, false);
+  $("#undo-compile").click();
+  assert.equal($("#prompt").value, "@图片1 ");
+  assert.equal($("#undo-compile").hidden, true);
+
+  $("#compile-model").value = "fast";
+  $("#compile-model").dispatchEvent(new window.Event("change"));
+  assert.equal(window.localStorage.getItem("rph-h3-compile-model"), "fast");
+  $("#compile").click();
+  await settleAddon();
+  assert.equal($("#prompt").value, "@图片1 沿栏杆缓慢推进，她呼吸平稳。");
+  settings.fastModel = "";
+  settings.customApiUrl = "https://chat.example/gateway/v1/";
+  $("#compile").click();
+  await settleAddon();
+  assert.equal($("#prompt").value, "@图片1 低机位对准天台。");
+
+  const chatCalls = calls.filter(({ url }) => url === chatEndpoint);
+  assert.deepEqual(storageReads, ["settings", "settings", "settings"]);
+  assert.deepEqual(chatCalls.map(({ init }) => JSON.parse(init.body).model), ["current-chat", "fast-chat", "current-chat"]);
+  for (const { init } of chatCalls) {
+    assert.equal(init.method, "POST");
+    assert.equal(new Headers(init.headers).get("Authorization"), "Bearer " + chatKey);
+    assert.equal(init.redirect, "error");
+    assert.equal(init.credentials, "omit");
+    assert.ok(init.signal instanceof window.AbortSignal);
+    assert.ok(!init.body.includes(chatKey));
+  }
+  const payload = JSON.parse(chatCalls[0].init.body);
+  assert.equal(payload.temperature, 0.7);
+  assert.equal(payload.stream, false);
+  assert.deepEqual(payload.messages.map(({ role }) => role), ["system", "user"]);
+  assert.match(payload.messages[0].content, /纯文本.*Markdown/);
+  assert.match(payload.messages[0].content, /15 秒安排 3–4 镜，30 秒安排 5–7 镜/);
+  const input = payload.messages[1].content;
+  assert.match(input, /目标预设：30 秒横屏\n时长：30 秒\n画幅：横屏 16:9/);
+  assert.match(input, /参考图：@图片1 插图\n/);
+  assert.match(input, /前情一风{397}\n前情二\n/);
+  assert.match(input, /当前消息剧情：\n雨停了。她抬头望向天台。\n当前提示词：\n@图片1$/);
+  assert.doesNotMatch(input, /推理|第三条以前|截断标记|@图片2|card\.png/);
+
+  $("#generate").click();
+  await settleAddon();
+  const h3Calls = calls.filter(({ path }) => path.startsWith("/__h3/"));
+  assert.deepEqual(h3Calls.map(({ path }) => path), [api + "/status", api + "/presets", api + "/uploads", api + "/jobs"]);
+  for (const { url, init } of h3Calls) {
+    assert.ok(!url.includes(chatKey));
+    assert.equal(new Headers(init.headers).get("Authorization"), null);
+    assert.ok(!JSON.stringify(init).includes(chatKey));
+  }
+  const job = JSON.parse(h3Calls.at(-1).init.body);
+  assert.deepEqual(job.images, ["uploaded-image"]);
+  assert.equal(job.prompt, "@图片1 低机位对准天台。");
+});
+
+test("legacy message scope and read-only IndexedDB fallback support no-key chat APIs", async (t) => {
+  const html = message('<div class="markdown-body">海风吹过甲板。</div>', { className: "legacy-message" }) +
+    message('<div class="markdown-body">后面的消息</div>', { className: "legacy-message" });
+  const dbReads = [];
+  const { $, clickMessage, calls } = await openAddon(t, {
+    html, settings: null, preference: "fast",
+    setup(window) {
+      window.indexedDB = {
+        open(name, version) {
+          dbReads.push([name, version]);
+          const request = {
+            result: {
+              objectStoreNames: { contains: (store) => store === "store" },
+              transaction(store, mode) {
+                dbReads.push([store, mode]);
+                return { objectStore: () => ({
+                  get(key) {
+                    dbReads.push(key);
+                    const read = { result: { apiUrl: chatSettings.apiUrl, model: "same-chat", fastModel: "same-chat" } };
+                    queueMicrotask(() => read.onsuccess());
+                    return read;
+                  },
+                }) };
+              },
+              close() { dbReads.push("closed"); },
+            },
+          };
+          queueMicrotask(() => request.onsuccess());
+          return request;
+        },
+      };
+    },
+    fetchChat(url, init) {
+      assert.equal(url, chatEndpoint);
+      assert.equal(new Headers(init.headers).get("Authorization"), null);
+      return chatReply("镜头沿甲板推进，海风吹动船旗。");
+    },
+  });
+  clickMessage(".legacy-message:first-child .message-action-bar");
+  assert.equal($("#prompt").value, "海风吹过甲板。");
+  assert.equal($("#compile-model").value, "fast");
+  $("#compile").click();
+  await settleAddon();
+  assert.equal($("#prompt").value, "镜头沿甲板推进，海风吹动船旗。");
+  assert.deepEqual(dbReads, [["RPHubDB", 1], ["store", "readonly"], "rp_hub_settings", "closed"]);
+  const body = JSON.parse(calls.at(-1).init.body);
+  assert.equal(body.model, "same-chat");
+  assert.match(body.messages[1].content, /画幅：竖屏 9:16\n参考图：无/);
+});
+
+test("compilation reports settings, authorization and reference errors, and can stop or time out", async (t) => {
+  const settings = {};
+  let result;
+  let runTimeout;
+  const { $, calls } = await openAddon(t, {
+    settings,
+    setup(window) {
+      const realSetTimeout = window.setTimeout;
+      window.setTimeout = (callback, delay, ...args) => {
+        if (delay === 60_000) {
+          runTimeout = callback;
+          return realSetTimeout(() => {}, delay);
+        }
+        return realSetTimeout(callback, delay, ...args);
+      };
+    },
+    fetchChat(_url, init) {
+      if (result) return result;
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+    },
+  });
+  $("#prompt").value = "夜里下雨";
+  const compile = async () => { $("#compile").click(); await settleAddon(); };
+  await compile();
+  assert.match($("#notice").textContent, /填写聊天 API 地址/);
+  settings.apiUrl = chatSettings.apiUrl;
+  await compile();
+  assert.match($("#notice").textContent, /选择聊天模型/);
+  settings.model = "current-chat";
+  settings.apiKey = chatKey;
+  settings.apiUrl = origin + "/__h3/api";
+  await compile();
+  assert.match($("#notice").textContent, /有效的聊天 API 基础地址/);
+  assert.deepEqual(calls.map(({ path }) => path), [api + "/status", api + "/presets"]);
+
+  settings.apiUrl = chatSettings.apiUrl;
+  settings.apiKey = "";
+  result = new Response(null, { status: 401 });
+  await compile();
+  assert.match($("#notice").textContent, /填写 API 密钥/);
+  result = new Response(null, { status: 500 });
+  await compile();
+  assert.match($("#notice").textContent, /HTTP 500/);
+  result = chatReply("@图片2 雨落在玻璃上。");
+  await compile();
+  assert.match($("#notice").textContent, /引用了未添加的参考图/);
+  assert.equal($("#prompt").value, "夜里下雨");
+
+  result = null;
+  await compile();
+  const stopped = calls.at(-1).init.signal;
+  assert.equal(stopped.aborted, false);
+  assert.equal($("#compile").textContent, "停止生成");
+  await compile();
+  assert.equal(stopped.aborted, true);
+  assert.match($("#notice").textContent, /已停止生成/);
+  await compile();
+  const timedOut = calls.at(-1).init.signal;
+  runTimeout();
+  await settleAddon();
+  assert.equal(timedOut.aborted, true);
+  assert.match($("#notice").textContent, /超时（60 秒）/);
+  assert.equal($("#compile").textContent, "✨ AI 生成分镜");
+  assert.equal($("#prompt").value, "夜里下雨");
+});
+
+test("constant-time equality compares equal and different UTF-8 values of any length", async () => {
+  assert.equal(await constantTimeEqual("口令", "口令"), true);
+  assert.equal(await constantTimeEqual("密码", "口令"), false);
+  assert.equal(await constantTimeEqual("", "口令"), false);
+  assert.equal(await constantTimeEqual("口令", "口令 "), false);
+});
+
+test("HMAC session rejects tampering, expiry, the wrong secret, and malformed signatures", async () => {
+  const now = 1_790_000_000_000;
+  const expiry = now + 30 * 86400 * 1000;
+  const token = await signAuthSessionToken(env.ACCESS_TOKEN, now);
+  assert.equal(await verifyAuthSessionToken(token, env.ACCESS_TOKEN, expiry - 1), true);
+  assert.equal(await verifyAuthSessionToken(token, env.ACCESS_TOKEN, expiry), false);
+  assert.equal(await verifyAuthSessionToken(token, "wrong-secret", now), false);
+  const [version, exp, sig] = token.split(".");
+  const altered = (sig[0] === "A" ? "B" : "A") + sig.slice(1);
+  for (const value of [version + "." + exp + "." + altered, "v1." + (Number(exp) - 1) + "." + sig, token + "=", "v1.foo.sig"]) {
+    assert.equal(await verifyAuthSessionToken(value, env.ACCESS_TOKEN, now), false);
+  }
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const alias = alphabet[alphabet.indexOf(sig.at(-1)) + 1];
+  assert.equal(await verifyAuthSessionToken(token.slice(0, -1) + alias, env.ACCESS_TOKEN, now), false);
+});
+
+test("cookie parsing matches the complete name and preserves embedded equals signs", () => {
+  assert.equal(readCookieValue(null, "session"), null);
+  assert.equal(readCookieValue("other=x; prefixsession=wrong; bad; session = a=b ; id=6", "session"), "a=b");
+  assert.equal(readCookieValue("SESSION=wrong; xsession=wrong", "session"), null);
+  assert.equal(readCookieValue("session=", "session"), "");
+});
+
+test("single byte ranges clip correctly and detect invalid or unsatisfiable ranges", () => {
+  assert.equal(parseSingleByteRange(null, 10), null);
+  for (const [range, start, end] of [
+    ["bytes=0-1", 0, 1], ["bytes=4-", 4, 9], ["bytes=-4", 6, 9], ["BYTES=-11", 0, 9],
+    ["bytes=9-99", 9, 9], ["bytes=2-9999999999999999999999", 2, 9], ["bytes=-9999999999999999999999", 0, 9],
+  ]) {
+    assert.deepEqual(parseSingleByteRange(range, 10), { start, end, length: end - start + 1 });
+  }
+  for (const range of ["", "items=0-1", "bytes=-", "bytes=-0", "bytes=3-2", "bytes=10-", "bytes=0-1,5-6", "bytes=x"]) {
+    assert.equal(parseSingleByteRange(range, 10), "invalid", range);
+  }
+  assert.equal(parseSingleByteRange("bytes=0-", 0), "invalid");
+});
+
+test("R2 serves GET, Safari probe, HEAD, If-Range, unsatisfiable and download responses", async () => {
+  const bucket = makeBucket();
+  await seedBucket(bucket);
+  await bucket.put(r2PosterKey(id), new Uint8Array([1, 2]), { httpMetadata: { contentType: "image/jpeg" } });
+  const serve = (init, kind = "video", download = false) => serveR2Media(req(mediaPath, init), bucket, id, kind, download);
+  const full = await serve();
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("Accept-Ranges"), "bytes");
+  assert.equal(full.headers.get("Content-Type"), "video/mp4");
+  assert.equal(full.headers.get("Content-Length"), "10");
+  assert.equal(await full.text(), "0123456789");
+  const partial = await serve({ headers: { Range: "bytes=0-1", "If-Range": full.headers.get("ETag") } }, "video", true);
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get("Content-Range"), "bytes 0-1/10");
+  assert.equal(partial.headers.get("Content-Length"), "2");
+  assert.equal(partial.headers.get("Content-Disposition"), 'attachment; filename="rph-h3-42.mp4"');
+  assert.deepEqual(bucket.reads.at(-1).options.range, { offset: 0, length: 2 });
+  assert.equal(await partial.text(), "01");
+  const headCalls = bucket.reads.length;
+  const head = await serve({ method: "HEAD", headers: { Range: "bytes=0-1" } }, "poster", true);
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("Content-Length"), "2");
+  assert.equal(head.headers.get("Content-Range"), null);
+  assert.equal(head.headers.get("Content-Disposition"), 'attachment; filename="rph-h3-42.jpg"');
+  assert.equal(head.body, null);
+  assert.equal(bucket.reads.length, headCalls);
+  for (const range of ["bytes=-0", "bytes=10-11", "bytes=garbage"]) {
+    const invalid = await serve({ headers: { Range: range } });
+    assert.equal(invalid.status, 416);
+    assert.equal(invalid.headers.get("Content-Range"), "bytes */10");
+    assert.equal(invalid.body, null);
+  }
+  for (const headers of [
+    { Range: "seconds=0-1" }, { Range: "bytes=0-1,5-6" }, { Range: "bytes=0-1", "If-Range": "W/" + full.headers.get("ETag") },
+  ]) {
+    const response = await serve({ headers });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "0123456789");
+  }
+  const suffix = await serve({ headers: { Range: "bytes=-2", "If-Range": full.headers.get("Last-Modified") } });
+  assert.equal(suffix.status, 206);
+  assert.equal(await suffix.text(), "89");
+});
+
+test("proxy helpers preserve query strings, resolve relative redirects and detect entry paths", () => {
+  const config = { UPSTREAM_ORIGIN: " https://rp.example/ ", UPSTREAM_BASE_PATH: "/RP-Hub/" };
+  assert.equal(buildUpstreamUrl(new URL(origin + "/"), config), "https://rp.example/RP-Hub/");
+  assert.equal(buildUpstreamUrl(new URL(origin + "/RP-Hub"), config), "https://rp.example/RP-Hub/");
+  assert.equal(buildUpstreamUrl(new URL(origin + "/RP-Hub/assets/app.js?v=a%2Bb"), config),
+    "https://rp.example/RP-Hub/assets/app.js?v=a%2Bb");
+  assert.equal(buildUpstreamUrl(new URL(origin + "/abc"), { ...config, UPSTREAM_BASE_PATH: "" }), "https://rp.example/abc");
+  assert.equal(rewriteUpstreamLocation("https://rp.example/RP-Hub/index.html?q=1#x", origin, config), origin + "/index.html?q=1#x");
+  assert.equal(rewriteUpstreamLocation("../other/?q=2", origin, config, "https://rp.example/RP-Hub/assets/file"), origin + "/other/?q=2");
+  assert.equal(rewriteUpstreamLocation("/elsewhere", origin, config), "https://rp.example/elsewhere");
+  assert.equal(rewriteUpstreamLocation("https://else.example/x", origin, config), "https://else.example/x");
+  assert.equal(isMainHtmlPath("/"), true);
+  assert.equal(isMainHtmlPath("/index.html"), true);
+  assert.equal(isMainHtmlPath("/assets/index.html"), false);
+  assert.equal(isMainHtmlPath("/index.htm"), false);
+});
+
+test("Worker injects RP-Hub entry HTML and streams other RP-Hub paths", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.redirect, "manual");
+    assert.equal(init.headers.get("Cookie"), null);
+    assert.equal(init.headers.get("X-Access-Token"), null);
+    if (url.endsWith("/assets/app.js")) {
+      assert.equal(init.headers.get("If-None-Match"), '"v1"');
+      return new Response("const app = 1;", { headers: { "Content-Type": "application/javascript", ETag: '"v2"' } });
+    }
+    assert.equal(url, "https://sta1n156.github.io/RP-Hub/");
+    assert.equal(init.headers.get("If-None-Match"), null);
+    return new Response('<meta name="viewport" content="width=device-width"><body>RP-Hub</body>', {
+      headers: { "Content-Type": "text/html", ETag: '"v1"', "Set-Cookie": "foreign=1" },
+    });
+  });
+  globalThis.HTMLRewriter = class {
+    handlers = new Map();
+    on(selector, handler) { this.handlers.set(selector, handler); return this; }
+    transform(response) {
+      const { handlers } = this;
+      return new Response(new ReadableStream({
+        async start(controller) {
+          let text = await response.text();
+          let viewport = "width=device-width";
+          handlers.get('meta[name="viewport"]').element({
+            getAttribute: () => viewport,
+            setAttribute: (name, value) => { viewport = value; },
+          });
+          text = text.replace("width=device-width", viewport);
+          handlers.get("body").element({ append: (html) => { text = text.replace("</body>", html + "</body>"); } });
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      }), response);
+    }
+  };
+  t.after(() => { delete globalThis.HTMLRewriter; });
+  const ctx = makeContext();
+  for (const path of ["/", "/RP-Hub"]) {
+    const res = await worker.fetch(req(path, withAuth({ headers: { Cookie: "private=1", "If-None-Match": '"v1"' } })), env, ctx);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("ETag"), null);
+    assert.equal(res.headers.get("Set-Cookie"), null);
+    const html = await res.text();
+    assert.ok(html.includes('src="/__h3/addon.js?v=' + ADDON_VERSION + '" defer'));
+    assert.ok(html.includes("width=device-width, viewport-fit=cover"));
+  }
+  const asset = await worker.fetch(req("/assets/app.js", { headers: { "If-None-Match": '"v1"' } }), env, ctx);
+  assert.equal(asset.headers.get("ETag"), '"v2"');
+  assert.equal(await asset.text(), "const app = 1;");
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+test("Worker public routes, auth cookie, protected routes, logout and R2 media", async () => {
+  const bucket = makeBucket();
+  const meta = await seedBucket(bucket);
+  const ctx = makeContext();
+  const bindings = { ...env, H3_MEDIA: bucket };
+  const run = (path, init) => worker.fetch(req(path, init), bindings, ctx);
+  const script = await run("/__h3/addon.js");
+  assert.equal(script.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+  assert.equal(script.headers.get("Cache-Control"), "no-cache");
+  assert.equal(await script.text(), ADDON_JS);
+  const expected = { authRequired: true, authenticated: false, cardConfigured: true, r2Enabled: true, addonVersion: ADDON_VERSION };
+  assert.deepEqual(await (await run(api + "/status")).json(), expected);
+  assert.equal((await run(api + "/auth", jsonBody({ passphrase: "wrong" }))).status, 401);
+  assert.equal((await run(api + "/auth", { ...jsonBody({}), headers: { Origin: "https://other.example" } })).status, 403);
+  for (const [path, method] of [
+    ["/presets", "GET"], ["/uploads", "POST"], ["/jobs", "POST"], ["/jobs/42", "GET"],
+    ["/jobs/42/cancel", "POST"], ["/jobs/42/persist", "POST"], ["/jobs/42", "DELETE"], ["/library", "GET"],
+  ]) {
+    assert.equal((await run(api + path, { method })).status, 401, path);
+  }
+  assert.equal((await run(mediaPath)).status, 401);
+  const deniedHead = await run(mediaPath, { method: "HEAD" });
+  assert.equal(deniedHead.status, 401);
+  assert.equal(deniedHead.body, null);
+  const login = await run(api + "/auth", jsonBody({ passphrase: env.ACCESS_TOKEN }));
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get("Set-Cookie");
+  assert.match(setCookie, /Path=\/__h3; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure/);
+  assert.ok(!setCookie.includes(env.ACCESS_TOKEN));
+  const cookie = setCookie.split(";")[0];
+  assert.ok(cookie.startsWith(AUTH_COOKIE_NAME + "=v1."));
+  const headers = { Cookie: "other=1; " + cookie };
+  assert.deepEqual(await (await run(api + "/status", { headers })).json(), { ...expected, authenticated: true });
+  assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
+  assert.deepEqual(await (await run(api + "/library", { headers })).json(), { r2Enabled: true, items: [meta] });
+  const media = await run(mediaPath + "?download=1", { headers: { ...headers, Range: "bytes=0-1" } });
+  assert.equal(media.status, 206);
+  assert.equal(media.headers.get("Content-Disposition"), 'attachment; filename="rph-h3-42.mp4"');
+  assert.equal(await media.text(), "01");
+  const logout = await run(api + "/logout", { method: "POST", headers });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get("Set-Cookie"), /HttpOnly; SameSite=Lax; Max-Age=0; Secure/);
+  assert.deepEqual(await logout.json(), { authenticated: false });
+  const noConfig = await worker.fetch(req(api + "/status"), {}, ctx);
+  assert.deepEqual(await noConfig.json(), { ...expected, authRequired: false, authenticated: true, cardConfigured: false, r2Enabled: false });
+});
+
+test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after expiry, persist and delete", async (t) => {
+  const waiting = { id, status: "pending", preset: "standard_portrait", prompt: "海边日落" };
+  const done = { ...waiting, status: "done", has_video: true, has_poster: true };
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), { ...env, H3_MEDIA: bucket }, ctx);
+  let expired = false;
+  let deleteFailed = false;
+  t.mock.method(globalThis, "fetch", async (value, init) => {
+    assert.equal(init.headers.Authorization, "Bearer " + env.H3_CARD_CODE);
+    assert.equal(init.redirect, "manual");
+    const { pathname } = new URL(value);
+    if (pathname.endsWith("/presets")) return Response.json({ presets: [] });
+    if (pathname.endsWith("/jobs") && init.method === "POST") {
+      assert.equal(init.headers["Idempotency-Key"], "same-draft");
+      assert.deepEqual(JSON.parse(init.body), { preset: waiting.preset, prompt: waiting.prompt });
+      return Response.json({ job: waiting, replayed: false });
+    }
+    if (pathname.endsWith("/cancel")) return Response.json({ job: { ...waiting, status: "cancelled" } });
+    if (pathname.endsWith("/video")) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(6 * 1024 * 1024));
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      return new Response(body, { headers: { "Content-Type": "video/mp4" } });
+    }
+    if (pathname.endsWith("/poster")) return new Response(bytes, { headers: { "Content-Type": "image/webp", "Content-Length": "10" } });
+    if (init.method === "DELETE") return new Response(null, { status: deleteFailed ? 500 : 404 });
+    if (expired) return new Response(env.H3_CARD_CODE, { status: 404 });
+    return Response.json({ job: { ...done, progress: encodeURIComponent(env.ACCESS_TOKEN), error: env.H3_CARD_CODE, extra: env.H3_CARD_CODE } });
+  });
+  assert.ok((await (await run(api + "/presets")).json()).presets.length > 0);
+  const created = await run(api + "/jobs", jsonBody({ preset: waiting.preset, prompt: waiting.prompt, idempotencyKey: "same-draft", ignored: true }));
+  assert.equal((await created.json()).job.status, "pending");
+  assert.equal((await (await run(api + "/jobs/42/cancel", jsonBody({}))).json()).job.status, "cancelled");
+  const detail = await run(api + "/jobs/42");
+  assert.equal(detail.status, 200);
+  const result = await detail.json();
+  assert.equal(result.job.status, "done");
+  assert.equal(result.job.progress, "[已隐藏]");
+  assert.equal(result.job.error, "[已隐藏]");
+  assert.equal(result.job.extra, undefined);
+  assert.equal(result.persisted, false);
+  assert.equal(ctx.pending.length, 1);
+  await Promise.all(ctx.pending);
+  assert.deepEqual(bucket.parts, [6 * 1024 * 1024, 10]);
+  expired = true;
+  const saved = await (await run(api + "/jobs/42")).json();
+  assert.equal(saved.storage, "r2");
+  assert.equal(saved.job.prompt, done.prompt);
+  assert.equal(saved.posterUrl, mediaPath + "?kind=poster");
+  assert.equal((await (await run(api + "/jobs/42/persist", jsonBody({}))).json()).persisted, true);
+  deleteFailed = true;
+  assert.equal((await run(api + "/jobs/42", { method: "DELETE" })).status, 500);
+  assert.ok(await bucket.head(r2VideoKey(id)));
+  deleteFailed = false;
+  assert.deepEqual(await (await run(api + "/jobs/42", { method: "DELETE" })).json(), { deleted: true });
+  assert.equal((await run(api + "/jobs/42")).status, 404);
+  assert.equal((await run(mediaPath)).status, 404);
+  assert.deepEqual((await (await run(api + "/library")).json()).items, []);
+});
+
+test("deleting during a background save prevents the R2 job and media from reappearing", async (t) => {
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), { ...env, H3_MEDIA: bucket }, ctx);
+  const { promise: mediaStarted, resolve: startMedia } = Promise.withResolvers();
+  const { promise: releaseMedia, resolve: finishMedia } = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    if (url.endsWith("?download=1")) {
+      startMedia();
+      await releaseMedia;
+      return new Response(bytes, { headers: { "Content-Type": "video/mp4", "Content-Length": "10" } });
+    }
+    return Response.json({ job: { id, status: "done", has_video: true } });
+  });
+  assert.equal((await run(api + "/jobs/42")).status, 200);
+  await mediaStarted;
+  try {
+    assert.equal((await run(api + "/jobs/42", { method: "DELETE" })).status, 200);
+  } finally {
+    finishMedia();
+  }
+  await Promise.all(ctx.pending);
+  assert.equal(await bucket.head(r2VideoKey(id)), null);
+  assert.equal((await run(mediaPath)).status, 404);
+});
+
+test("Worker streams H3 direct and signed media without exposing secrets or signed URLs", async (t) => {
+  let signed = true;
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    const host = new URL(url).hostname;
+    const headers = new Headers(init.headers);
+    if (host === "h3.coolhs.com") {
+      assert.equal(headers.get("Authorization"), "Bearer " + env.H3_CARD_CODE);
+      if (!signed) {
+        return new Response(env.H3_CARD_CODE, {
+          status: 416, headers: { "Content-Range": "bytes */10", "Content-Type": "text/plain" },
+        });
+      }
+      return new Response(null, { status: 302, headers: { Location: "https://objects.example/signed?opaque=secret" } });
+    }
+    assert.equal(host, "objects.example");
+    assert.equal(headers.get("Authorization"), null);
+    assert.equal(headers.get("X-Access-Token"), null);
+    assert.equal(init.redirect, "manual");
+    if (init.method === "HEAD") return new Response(null, { status: 403 });
+    const ranged = headers.has("Range");
+    const resultHeaders = { "Content-Type": "video/mp4", "Content-Length": ranged ? "2" : "10" };
+    if (ranged) {
+      assert.equal(headers.get("Range"), "bytes=0-1");
+      resultHeaders["Content-Range"] = "bytes 0-1/10";
+    }
+    return new Response(ranged ? bytes.slice(0, 2) : bytes, { status: ranged ? 206 : 200, headers: resultHeaders });
+  });
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), env, makeContext());
+  const part = await run(mediaPath + "?kind=video&download=1", { headers: { Range: "bytes=0-1" } });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get("Location"), null);
+  assert.equal(part.headers.get("Content-Range"), "bytes 0-1/10");
+  assert.match(part.headers.get("Content-Disposition"), /attachment/);
+  assert.equal(await part.text(), "01");
+  const head = await run(mediaPath, { method: "HEAD", headers: { Range: "bytes=0-1" } });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("Content-Length"), "10");
+  assert.equal(head.body, null);
+  signed = false;
+  const invalid = await run(mediaPath, { headers: { Range: "bytes=20-" } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get("Content-Range"), "bytes */10");
+  assert.equal(invalid.body, null);
+  assert.equal(fetch.mock.callCount(), 6);
+});
+
+test("Worker accepts URL and multipart images with size caps and redirect safety", async (t) => {
+  const run = (init) => worker.fetch(req(api + "/uploads", withAuth(init)), env, makeContext());
+  const max = H3_UPLOAD_MAX_BYTES.image;
+  let uploaded = 0;
+  let stopped = false;
+  t.mock.method(globalThis, "fetch", async (value, init) => {
+    const url = new URL(value);
+    if (url.hostname === "images.example") {
+      assert.equal(new Headers(init.headers).get("Authorization"), null);
+      assert.equal(init.redirect, "manual");
+      if (url.pathname === "/redirect") return Response.redirect("https://127.0.0.1/file", 302);
+      if (url.pathname === "/big") {
+        const stream = new ReadableStream({
+          pull(controller) { controller.enqueue(new Uint8Array(max / 4)); },
+          cancel() { stopped = true; },
+        });
+        return new Response(stream, { headers: { "Content-Type": "image/png" } });
+      }
+      return new Response(bytes, { headers: { "Content-Type": "image/png", "Content-Length": "10" } });
+    }
+    assert.equal(url.hostname, "h3.coolhs.com");
+    assert.equal(init.headers.Authorization, "Bearer " + env.H3_CARD_CODE);
+    if (url.pathname.endsWith("/presign")) return new Response(null, { status: 404 });
+    assert.equal(url.pathname, "/api/v1/uploads");
+    assert.equal(await init.body.get("files").text(), "0123456789");
+    uploaded++;
+    return Response.json({ items: [{ ref: "stored-image" }] });
+  });
+
+  const fromUrl = (imageUrl) => run(jsonBody({ kind: "image", imageUrl }));
+  assert.equal((await (await fromUrl("https://images.example/image")).json()).ref, "stored-image");
+  for (const url of ["http://images.example/image", "https://[::1]/a", "https://images.example/redirect", "https://device.home.arpa/a"]) {
+    assert.equal((await fromUrl(url)).status, 400, url);
+  }
+  assert.equal((await fromUrl("https://images.example/big")).status, 413);
+  assert.equal(stopped, true);
+  const form = new FormData();
+  form.set("file", new Blob([bytes], { type: "image/png" }), "图.png");
+  form.set("kind", "image");
+  assert.equal((await (await run({ method: "POST", body: form })).json()).ref, "stored-image");
+  form.set("file", new Blob([new Uint8Array(max + 1)], { type: "image/png" }), "oversize.png");
+  assert.equal((await run({ method: "POST", body: form })).status, 413);
+  assert.equal(uploaded, 2);
+});
+
+test("multipart video streams to H3 across boundary splits and rejects a mismatched trailing kind", async (t) => {
+  const requestBoundary = "test-boundary";
+  const file = "first\r\n--test-boundary-not-delimiter\r\nlast";
+  const run = async (kind) => {
+    const body = new TextEncoder().encode(
+      '--' + requestBoundary + '\r\nContent-Disposition: form-data; name="file"; filename="ref.mp4"\r\n' +
+      "Content-Type: video/mp4\r\n\r\n" + file +
+      '\r\n--' + requestBoundary + '\r\nContent-Disposition: form-data; name="kind"\r\n\r\n' +
+      kind + "\r\n--" + requestBoundary + "--\r\n",
+    );
+    let offset = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (offset >= body.length) { controller.close(); return; }
+        controller.enqueue(body.subarray(offset, offset + 3));
+        offset += 3;
+      },
+    });
+    return worker.fetch(req(api + "/uploads", withAuth({
+      method: "POST", headers: { "Content-Type": 'multipart/form-data; boundary="' + requestBoundary + '"' },
+      body: stream, duplex: "half",
+    })), env, makeContext());
+  };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(new URL(url).pathname, "/api/v1/uploads/video");
+    assert.ok(init.body instanceof ReadableStream);
+    const form = await new Response(init.body, { headers: init.headers }).formData();
+    assert.equal(await form.get("file").text(), file);
+    return Response.json({ item: { ref: "stored-video" } });
+  });
+  const result = await run("video");
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { ref: "stored-video", name: "ref.mp4", size: file.length, seconds: null });
+  assert.equal((await run("audio")).status, 400);
+});
+
+test("multipart video enforces the byte limit against a lengthless stream", async (t) => {
+  const encoder = new TextEncoder();
+  const head = encoder.encode('--test\r\nContent-Disposition: form-data; name="kind"\r\n\r\nvideo\r\n' +
+    '--test\r\nContent-Disposition: form-data; name="file"; filename="ref.mp4"\r\nContent-Type: video/mp4\r\n\r\n');
+  const chunk = new Uint8Array(4 * 1024 * 1024);
+  let sent = 0;
+  let cancelled = false;
+  const input = new ReadableStream({
+    start(controller) { controller.enqueue(head); },
+    pull(controller) { sent += chunk.length; controller.enqueue(chunk); },
+    cancel() { cancelled = true; },
+  });
+  let received = 0;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    for await (const block of init.body) received += block.length;
+    assert.fail("An oversized body must not produce a successful upstream upload");
+  });
+  const request = req(api + "/uploads", withAuth({
+    method: "POST", body: input, duplex: "half", headers: { "Content-Type": "multipart/form-data; boundary=test" },
+  }));
+  const response = await worker.fetch(request, env, makeContext());
+  assert.equal(response.status, 413);
+  assert.ok(received >= H3_UPLOAD_MAX_BYTES.video - chunk.length);
+  assert.ok(sent <= H3_UPLOAD_MAX_BYTES.video + chunk.length * 2);
+  assert.equal(cancelled, true);
+});

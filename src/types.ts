@@ -1,0 +1,76 @@
+export interface Env {
+  UPSTREAM_ORIGIN?: string;
+  UPSTREAM_BASE_PATH?: string;
+  H3_BASE_URL?: string;
+  H3_CARD_CODE?: string;
+  ACCESS_TOKEN?: string;
+  H3_MEDIA?: R2Bucket;
+}
+
+export type H3PresetFamily = "direct" | "recipe" | "upscale" | "motion" | "template";
+
+export interface H3PresetInfo {
+  name: string;
+  label: string;
+  family: H3PresetFamily;
+  inputKind: "text" | "video";
+  maxImages: number;
+  maxRefVideos: number;
+  maxRefAudios: number;
+  defaultSeconds: number;
+  durations: number[];
+  width?: number;
+  height?: number;
+  available: boolean;
+  description: string;
+}
+
+export interface H3UpstreamJob {
+  id: number;
+  status: "pending" | "running" | "done" | "failed" | "cancelled";
+  preset: string;
+  workflow_id: string;
+  prompt: string;
+  width: number | null;
+  height: number | null;
+  seconds: number | null;
+  sampler_steps: number | null;
+  interpolate: boolean | null;
+  progress: string;
+  error: string;
+  has_video: boolean;
+  has_poster: boolean;
+  created_at: string;
+  started_at: string;
+  finished_at: string;
+  client_request_id: string;
+}
+
+export interface H3CreateJobPayload {
+  preset?: string;
+  workflow_id?: string;
+  prompt?: string;
+  width?: number;
+  height?: number;
+  seconds?: number;
+  sampler_steps?: number;
+  interpolate?: boolean;
+  images?: string[];
+  ref_videos?: string[];
+  ref_audios?: string[];
+  video?: string;
+}
+
+export interface StoredJobMeta {
+  h3JobId: number;
+  preset: string;
+  prompt: string;
+  width: number | null;
+  height: number | null;
+  seconds: number | null;
+  hasPoster: boolean;
+  videoKey: string;
+  posterKey: string | null;
+  createdAt: string;
+  persistedAt: string;
+}
