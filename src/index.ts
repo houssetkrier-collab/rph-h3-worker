@@ -15,7 +15,6 @@ import {
   assertSafeExternalImageUrl,
   cancelH3Job,
   createH3Job,
-  DEFAULT_H3_BASE_URL,
   deleteH3Job,
   fetchH3Media,
   fetchH3Presets,
@@ -245,10 +244,10 @@ async function readJob(
     throw new H3ApiError(404, "job_deleted", "任务已删除");
   }
   try {
-    if (!cardCode) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
+    if (!baseUrl || !cardCode) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
     job = await getH3Job(baseUrl, cardCode, id);
   } catch (error) {
-    if (bucket && (!cardCode || (error instanceof H3ApiError && error.status === 404))) {
+    if (bucket && (!baseUrl || !cardCode || (error instanceof H3ApiError && error.status === 404))) {
       const meta = await readJobMetaFromR2(bucket, id);
       if (meta && await isJobPersistedInR2(bucket, id)) return jobDetails(jobFromMeta(meta), true, meta.characterName ?? "");
     }
@@ -344,7 +343,10 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     activeSecret = cookieCard || envCard;
     const secure = url.protocol === "https:";
-    const resolveDefaultBase = () => normalizeH3BaseUrl(env.H3_BASE_URL ?? "");
+    const resolveDefaultBase = () => {
+      const raw = (env.H3_BASE_URL ?? "").trim();
+      return raw ? normalizeH3BaseUrl(raw) : "";
+    };
 
     if (method !== "GET" && method !== "HEAD") {
       const origin = request.headers.get("Origin");
@@ -355,21 +357,20 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     if (method === "GET" && path === "/__h3/api/status") {
       const authed = await isRequestAuthorized(request, env);
-      let defaultBaseUrl = DEFAULT_H3_BASE_URL;
-      if (authed) {
-        try { defaultBaseUrl = resolveDefaultBase(); } catch { defaultBaseUrl = DEFAULT_H3_BASE_URL; }
-      }
-      const hasCustomBase = Boolean(cookieBase && cookieBase !== defaultBaseUrl);
+      let serverBase = "";
+      try { serverBase = resolveDefaultBase(); } catch { serverBase = ""; }
+      const activeBase = cookieBase || serverBase;
+      const hasCustomBase = Boolean(cookieBase && cookieBase !== serverBase);
       const statusCard = hasCustomBase ? cookieCard : (cookieCard || envCard);
-      const statusSource = cookieCard ? "local" : (!hasCustomBase && envCard) ? "server" : "none";
+      const statusSource = cookieCard ? "local" : (!hasCustomBase && serverBase && envCard) ? "server" : "none";
       return json({
         authRequired: Boolean(accessToken),
         authenticated: authed,
-        cardConfigured: Boolean(statusCard),
+        cardConfigured: Boolean(activeBase && statusCard),
         cardSource: statusSource,
-        baseUrl: authed ? (cookieBase || defaultBaseUrl) : DEFAULT_H3_BASE_URL,
-        defaultBaseUrl,
-        serverCardConfigured: Boolean(envCard),
+        baseUrl: authed ? activeBase : "",
+        defaultBaseUrl: authed ? serverBase : "",
+        serverCardConfigured: Boolean(serverBase && envCard),
         r2Enabled: Boolean(env.H3_MEDIA),
         addonVersion: ADDON_VERSION,
       });
@@ -464,11 +465,11 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       if (clearAll) {
         return json({
           ok: true,
-          cardConfigured: Boolean(envCard),
-          cardSource: envCard ? "server" : "none",
+          cardConfigured: Boolean(defaultBaseUrl && envCard),
+          cardSource: (defaultBaseUrl && envCard) ? "server" : "none",
           baseUrl: defaultBaseUrl,
           defaultBaseUrl,
-          serverCardConfigured: Boolean(envCard),
+          serverCardConfigured: Boolean(defaultBaseUrl && envCard),
         }, 200, [
           buildH3CookieHeader(CARD_COOKIE_NAME, "", secure),
           buildH3CookieHeader(BASE_COOKIE_NAME, "", secure),
@@ -486,6 +487,9 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       }
       const validatedBase = typeof body.baseUrl === "string" ? validateUserH3BaseUrl(body.baseUrl, url.origin) : cookieBase;
       const effectiveBase = validatedBase || defaultBaseUrl;
+      if (!effectiveBase) {
+        return errorResponse(400, "invalid_base_url", "请填写 H3 接口地址");
+      }
       const isCustomBase = effectiveBase !== defaultBaseUrl;
       // 严禁把服务端环境变量 H3_CARD_CODE 发往用户自定义域名。
       const effectiveCard = isCustomBase ? (nextCard || cookieCard) : (nextCard || cookieCard || envCard);
@@ -574,7 +578,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       const results = await runPool(ids, 4, async (id) => {
         try {
           if (bucket) await deleteJobFromR2(bucket, id);
-          if (runtimeCard) {
+          if (baseUrl && runtimeCard) {
             try {
               await deleteH3Job(baseUrl, runtimeCard, id);
             } catch (error) {
@@ -628,7 +632,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       }
       if (method === "DELETE" && !action) {
         if (bucket) await deleteJobFromR2(bucket, id);
-        if (runtimeCard) {
+        if (baseUrl && runtimeCard) {
           try {
             await deleteH3Job(baseUrl, runtimeCard, id);
           } catch (error) {

@@ -11,8 +11,7 @@
   },
   "vars": {
     "UPSTREAM_ORIGIN": "https://sta1n156.github.io",
-    "UPSTREAM_BASE_PATH": "/RP-Hub",
-    "H3_BASE_URL": "https://h3.coolhs.com"
+    "UPSTREAM_BASE_PATH": "/RP-Hub"
   }
   // 启用 R2 永久存片时取消下面注释，并先执行: npx wrangler r2 bucket create rph-h3-media
   // ,"r2_buckets": [

@@ -18,7 +18,7 @@ crypto.subtle.timingSafeEqual = timingSafeEqual;
 
 const origin = "https://worker.example";
 const api = "/__h3/api";
-const env = { ACCESS_TOKEN: "pass + phrase", H3_CARD_CODE: "card-secret-123" };
+const env = { ACCESS_TOKEN: "pass + phrase", H3_CARD_CODE: "card-secret-123", H3_BASE_URL: "https://h3.example" };
 const id = 42;
 const mediaPath = "/__h3/media/" + id;
 const bytes = new TextEncoder().encode("0123456789");
@@ -81,7 +81,7 @@ async function openAddon(t, { html = "", settings = chatSettings, fetchChat, set
     if (path === api + "/status") {
       return Response.json({
         authRequired: false, authenticated: true, cardConfigured: true,
-        cardSource: "local", baseUrl: "https://h3.coolhs.com", defaultBaseUrl: "https://h3.coolhs.com",
+        cardSource: "local", baseUrl: "https://h3.example", defaultBaseUrl: "https://h3.example",
         serverCardConfigured: false, r2Enabled: true, addonVersion: ADDON_VERSION,
       });
     }
@@ -586,7 +586,7 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   assert.equal(await script.text(), ADDON_JS);
   const expected = {
     authRequired: true, authenticated: false, cardConfigured: true,
-    cardSource: "server", baseUrl: "https://h3.coolhs.com", defaultBaseUrl: "https://h3.coolhs.com",
+    cardSource: "server", baseUrl: "", defaultBaseUrl: "",
     serverCardConfigured: true, r2Enabled: true, addonVersion: ADDON_VERSION,
   };
   assert.deepEqual(await (await run(api + "/status")).json(), expected);
@@ -610,7 +610,9 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   const cookie = setCookie.split(";")[0];
   assert.ok(cookie.startsWith(AUTH_COOKIE_NAME + "=v1."));
   const headers = { Cookie: "other=1; " + cookie };
-  assert.deepEqual(await (await run(api + "/status", { headers })).json(), { ...expected, authenticated: true });
+  assert.deepEqual(await (await run(api + "/status", { headers })).json(), {
+    ...expected, authenticated: true, baseUrl: "https://h3.example", defaultBaseUrl: "https://h3.example",
+  });
   assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
   assert.deepEqual(await (await run(api + "/library", { headers })).json(), {
     r2Enabled: true, items: [{ ...meta, videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, totalsTruncated: false, characters: [],
@@ -790,7 +792,7 @@ test("Worker streams H3 direct and signed media without exposing secrets or sign
   const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
     const host = new URL(url).hostname;
     const headers = new Headers(init.headers);
-    if (host === "h3.coolhs.com") {
+    if (host === "h3.example") {
       assert.equal(headers.get("Authorization"), "Bearer " + env.H3_CARD_CODE);
       if (!signed) {
         return new Response(env.H3_CARD_CODE, {
@@ -851,7 +853,7 @@ test("Worker accepts URL and multipart images with size caps and redirect safety
       }
       return new Response(bytes, { headers: { "Content-Type": "image/png", "Content-Length": "10" } });
     }
-    assert.equal(url.hostname, "h3.coolhs.com");
+    assert.equal(url.hostname, "h3.example");
     assert.equal(init.headers.Authorization, "Bearer " + env.H3_CARD_CODE);
     if (url.pathname.endsWith("/presign")) return new Response(null, { status: 404 });
     assert.equal(url.pathname, "/api/v1/uploads");
@@ -970,10 +972,18 @@ test("Security: custom baseUrl never leaks env.H3_CARD_CODE, redacts cookie card
   };
   const ctx = makeContext();
 
-  // 1) Unauthenticated /status hides private H3_BASE_URL.
+  // 1) Unauthenticated /status hides private H3_BASE_URL (empty, no third-party default).
   const unauthedStatus = await (await worker.fetch(req(api + "/status"), privEnv, ctx)).json();
-  assert.equal(unauthedStatus.defaultBaseUrl, "https://h3.coolhs.com");
-  assert.equal(unauthedStatus.baseUrl, "https://h3.coolhs.com");
+  assert.equal(unauthedStatus.defaultBaseUrl, "");
+  assert.equal(unauthedStatus.baseUrl, "");
+  // Empty H3_BASE_URL has no built-in default domain and requires user baseUrl in /config.
+  const emptyBaseEnv = { ACCESS_TOKEN: env.ACCESS_TOKEN, H3_CARD_CODE: "card-only" };
+  const emptyStatus = await (await worker.fetch(req(api + "/status", withAuth()), emptyBaseEnv, ctx)).json();
+  assert.equal(emptyStatus.defaultBaseUrl, "");
+  assert.equal(emptyStatus.baseUrl, "");
+  assert.equal(emptyStatus.cardConfigured, false);
+  const missingBaseCfg = await worker.fetch(req(api + "/config", withAuth(jsonBody({ cardCode: "c1" }))), emptyBaseEnv, ctx);
+  assert.equal(missingBaseCfg.status, 400);
   // Authenticated /status shows configured private H3_BASE_URL.
   const authedStatus = await (await worker.fetch(req(api + "/status", withAuth()), privEnv, ctx)).json();
   assert.equal(authedStatus.defaultBaseUrl, "https://private-h3.example");

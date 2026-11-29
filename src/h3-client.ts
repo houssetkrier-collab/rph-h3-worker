@@ -1,8 +1,6 @@
 import { collectBlob, readChunks } from "./body.ts";
 import type { H3CreateJobPayload, H3PresetFamily, H3PresetInfo, H3UpstreamJob } from "./types.ts";
 
-export const DEFAULT_H3_BASE_URL = "https://h3.coolhs.com";
-
 export function isMediaType(kind: "video" | "poster", raw?: string | null): boolean {
   const type = raw?.split(";")[0].trim().toLowerCase() ?? "";
   return !type || type === "application/octet-stream" ||
@@ -143,9 +141,11 @@ export class H3ApiError extends Error {
 }
 
 export function normalizeH3BaseUrl(raw?: string): string {
+  const text = (raw ?? "").trim();
+  if (!text) throw new H3ApiError(503, "invalid_h3_config", "请先配置 H3 接口地址");
   let url: URL;
   try {
-    url = new URL(raw?.trim() || DEFAULT_H3_BASE_URL);
+    url = new URL(text);
   } catch {
     throw new H3ApiError(503, "invalid_h3_config", "H3 服务地址配置无效");
   }
