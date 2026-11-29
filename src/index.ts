@@ -39,9 +39,10 @@ import {
   r2CtxKey,
   readJobMetaFromR2,
   runPool,
+  sanitizeJobInput,
   serveR2Media,
 } from "./r2-store.ts";
-import type { Env, H3CreateJobPayload, H3UpstreamJob, StoredJobMeta } from "./types.ts";
+import type { Env, H3CreateJobPayload, H3UpstreamJob, StoredJobInput, StoredJobMeta } from "./types.ts";
 
 function json(value: unknown, status = 200, cookies?: string | string[]): Response {
   const headers = new Headers({ "Cache-Control": "no-store" });
@@ -200,13 +201,13 @@ function jobFromMeta(meta: StoredJobMeta): H3UpstreamJob {
     id: meta.h3JobId,
     status: "done",
     preset: meta.preset,
-    workflow_id: "",
+    workflow_id: meta.workflowId || "",
     prompt: meta.prompt,
     width: meta.width,
     height: meta.height,
     seconds: meta.seconds,
-    sampler_steps: null,
-    interpolate: null,
+    sampler_steps: meta.samplerSteps ?? null,
+    interpolate: typeof meta.interpolate === "boolean" ? meta.interpolate : null,
     progress: "",
     error: "",
     has_video: true,
@@ -218,13 +219,14 @@ function jobFromMeta(meta: StoredJobMeta): H3UpstreamJob {
   };
 }
 
-function jobDetails(job: H3UpstreamJob, persisted: boolean, characterName = ""): object {
+function jobDetails(job: H3UpstreamJob, persisted: boolean, characterName = "", input: StoredJobInput | null = null): object {
   const mediaUrl = `/__h3/media/${job.id}`;
   return {
     job,
     storage: persisted ? "r2" : "upstream",
     persisted,
     characterName,
+    ...(input ? { input } : {}),
     videoUrl: job.has_video ? `${mediaUrl}?kind=video` : null,
     downloadUrl: job.has_video ? `${mediaUrl}?kind=video&download=1` : null,
     posterUrl: job.has_poster ? `${mediaUrl}?kind=poster` : null,
@@ -249,21 +251,26 @@ async function readJob(
   } catch (error) {
     if (bucket && (!baseUrl || !cardCode || (error instanceof H3ApiError && error.status === 404))) {
       const meta = await readJobMetaFromR2(bucket, id);
-      if (meta && await isJobPersistedInR2(bucket, id)) return jobDetails(jobFromMeta(meta), true, meta.characterName ?? "");
+      if (meta && await isJobPersistedInR2(bucket, id)) {
+        return jobDetails(jobFromMeta(meta), true, meta.characterName ?? "", meta.input ?? null);
+      }
     }
     throw error;
   }
   let persisted = false;
   let characterName = "";
+  let input: StoredJobInput | null = null;
   if (bucket && job.status === "done" && job.has_video) {
     persisted = await isJobPersistedInR2(bucket, id);
     if (persisted) {
-      characterName = (await readJobMetaFromR2(bucket, id))?.characterName ?? "";
+      const meta = await readJobMetaFromR2(bucket, id);
+      characterName = meta?.characterName ?? "";
+      input = meta?.input ?? null;
     } else {
       ctx.waitUntil(persistH3JobToR2(env, baseUrl, cardCode, job).catch(() => undefined));
     }
   }
-  return jobDetails(job, persisted, characterName);
+  return jobDetails(job, persisted, characterName, input);
 }
 
 async function readMedia(
@@ -559,13 +566,18 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         throw new H3ApiError(400, "invalid_idempotency_key", "任务防重复标识无效");
       }
       const characterName = cleanCharacterName(body.characterName);
-      const created = await createH3Job(baseUrl, requireCard(), buildJobPayload(body), key || crypto.randomUUID());
-      if (bucket && characterName) {
-        ctx.waitUntil(bucket.put(r2CtxKey(created.job.id), JSON.stringify({ characterName }), {
+      const payload = buildJobPayload(body);
+      const created = await createH3Job(baseUrl, requireCard(), payload, key || crypto.randomUUID());
+      const storedInput = sanitizeJobInput(body, payload);
+      if (bucket && (characterName || storedInput)) {
+        await bucket.put(r2CtxKey(created.job.id), JSON.stringify({
+          characterName,
+          ...(storedInput ? { input: storedInput } : {}),
+        }), {
           httpMetadata: { contentType: "application/json; charset=utf-8" },
-        }).catch(() => undefined));
+        }).catch(() => undefined);
       }
-      return h3Json({ ...created, characterName }, env, activeSecret);
+      return h3Json({ ...created, characterName, ...(storedInput ? { input: storedInput } : {}) }, env, activeSecret);
     }
 
     if (method === "POST" && path === "/__h3/api/jobs/batch-delete") {
@@ -619,7 +631,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         if (await isJobDeletedFromR2(bucket, id)) return errorResponse(404, "job_deleted", "任务已删除");
         if (await isJobPersistedInR2(bucket, id)) {
           const meta = await readJobMetaFromR2(bucket, id);
-          if (meta) return h3Json(jobDetails(jobFromMeta(meta), true, meta.characterName ?? ""), env, activeSecret);
+          if (meta) return h3Json(jobDetails(jobFromMeta(meta), true, meta.characterName ?? "", meta.input ?? null), env, activeSecret);
         }
         const job = await getH3Job(baseUrl, requireCard(), id);
         if (job.status !== "done" || !job.has_video) {
@@ -627,8 +639,14 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         }
         const body = await readJsonObject(request).catch(() => ({} as Record<string, unknown>));
         const charName = cleanCharacterName(body.characterName);
-        const meta = await persistH3JobToR2(env, baseUrl, runtimeCard, job, charName);
-        return h3Json(jobDetails({ ...job, has_poster: meta?.hasPoster ?? false }, true, meta?.characterName ?? charName), env, activeSecret);
+        const meta = await persistH3JobToR2(env, baseUrl, runtimeCard, job, charName, body.input ?? null);
+        return h3Json(jobDetails({
+          ...job,
+          workflow_id: meta?.workflowId || job.workflow_id,
+          sampler_steps: meta?.samplerSteps ?? job.sampler_steps,
+          interpolate: typeof meta?.interpolate === "boolean" ? meta.interpolate : job.interpolate,
+          has_poster: meta?.hasPoster ?? false,
+        }, true, meta?.characterName ?? charName, meta?.input ?? null), env, activeSecret);
       }
       if (method === "DELETE" && !action) {
         if (bucket) await deleteJobFromR2(bucket, id);

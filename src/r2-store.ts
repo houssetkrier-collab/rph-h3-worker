@@ -1,5 +1,5 @@
 import { fetchH3Media, H3ApiError, isMediaType, mediaContentType } from "./h3-client.ts";
-import type { Env, H3UpstreamJob, LibraryPage, StoredJobMeta } from "./types.ts";
+import type { Env, H3CreateJobPayload, H3UpstreamJob, LibraryPage, StoredJobImageMeta, StoredJobInput, StoredJobMeta } from "./types.ts";
 
 export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
 export const MAX_POSTER_BYTES = 16 * 1024 * 1024;
@@ -44,6 +44,109 @@ export function r2CtxKey(h3JobId: number): string {
 
 export function cleanCharacterName(raw: unknown): string {
   return typeof raw === "string" ? raw.trim().slice(0, 96) : "";
+}
+
+function sanitizeRefUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const text = raw.trim();
+  if (!text || text.length > 1024) return "";
+  if (text.startsWith("/image/api/")) return text;
+  try {
+    const parsed = new URL(text);
+    return parsed.protocol === "https:" ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
+
+export function sanitizeJobInput(
+  raw: unknown,
+  fallbackPayload?: H3CreateJobPayload | null,
+): StoredJobInput | null {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const base = fallbackPayload && typeof fallbackPayload === "object" ? fallbackPayload : {};
+  const pickStr = (value: unknown, max: number): string =>
+    typeof value === "string" && value.trim() ? value.trim().slice(0, max) : "";
+  const pickInt = (value: unknown): number | null =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+  const pickPos = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+  const pickStrList = (value: unknown, maxItems: number, maxLen: number): string[] => Array.isArray(value)
+    ? value.slice(0, maxItems).filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, maxLen))
+    : [];
+  const pickLabelList = (value: unknown, limit: number, maxLen: number): string[] => Array.isArray(value)
+    ? value.slice(0, limit).map((item) => (typeof item === "string" ? item.trim().slice(0, maxLen) : ""))
+    : [];
+
+  const input: StoredJobInput = {};
+  const preset = pickStr(base.preset ?? source.preset, 256);
+  const workflowId = pickStr(base.workflow_id ?? source.workflow_id, 256);
+  const video = pickStr(base.video ?? source.video, 512);
+  if (preset) input.preset = preset;
+  if (workflowId) input.workflow_id = workflowId;
+  if (video) input.video = video;
+
+  const width = pickInt(base.width ?? source.width);
+  const height = pickInt(base.height ?? source.height);
+  const seconds = pickPos(base.seconds ?? source.seconds);
+  const samplerSteps = pickInt(base.sampler_steps ?? source.sampler_steps);
+  const interpolate = typeof base.interpolate === "boolean" ? base.interpolate
+    : (typeof source.interpolate === "boolean" ? source.interpolate : null);
+  if (width !== null) input.width = width;
+  if (height !== null) input.height = height;
+  if (seconds !== null) input.seconds = seconds;
+  if (samplerSteps !== null) input.sampler_steps = samplerSteps;
+  if (interpolate !== null) input.interpolate = interpolate;
+
+  const images = pickStrList(base.images ?? source.images, 20, 512);
+  if (images.length) {
+    input.images = images;
+    const imageRoles = pickLabelList(source.imageRoles, images.length, 128);
+    if (imageRoles.some(Boolean)) input.imageRoles = imageRoles;
+    if (Array.isArray(source.imageMeta)) {
+      const imageMeta: StoredJobImageMeta[] = source.imageMeta.slice(0, images.length).map((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return {};
+        const record = entry as Record<string, unknown>;
+        const item: StoredJobImageMeta = {};
+        const role = pickStr(record.role, 128);
+        const label = pickStr(record.label, 128);
+        const character = pickStr(record.character, 96);
+        const key = pickStr(record.key, 256);
+        const url = sanitizeRefUrl(record.url);
+        if (role) item.role = role;
+        if (label) item.label = label;
+        if (character) item.character = character;
+        if (key && key.startsWith("rp-images/characters/")) item.key = key;
+        if (url) item.url = url;
+        if (record.fromFrame === true) item.fromFrame = true;
+        return item;
+      });
+      if (imageMeta.some((item) => Object.keys(item).length > 0)) input.imageMeta = imageMeta;
+    }
+  }
+
+  const refVideos = pickStrList(base.ref_videos ?? source.ref_videos, 20, 512);
+  if (refVideos.length) {
+    input.ref_videos = refVideos;
+    const names = pickLabelList(source.refVideoNames, refVideos.length, 128);
+    if (names.some(Boolean)) input.refVideoNames = names;
+  }
+
+  const refAudios = pickStrList(base.ref_audios ?? source.ref_audios, 20, 512);
+  if (refAudios.length) {
+    input.ref_audios = refAudios;
+    const names = pickLabelList(source.refAudioNames, refAudios.length, 128);
+    if (names.some(Boolean)) input.refAudioNames = names;
+  }
+
+  if (!Object.keys(input).length) return null;
+  if (textEncoder.encode(JSON.stringify(input)).byteLength > 12288 && input.imageMeta) {
+    input.imageMeta = input.imageMeta.map(({ url: _u, ...rest }) => rest);
+  }
+  if (textEncoder.encode(JSON.stringify(input)).byteLength > 12288) {
+    delete input.imageMeta;
+  }
+  return textEncoder.encode(JSON.stringify(input)).byteLength <= 12288 ? input : null;
 }
 
 export interface ParsedByteRange {
@@ -209,14 +312,14 @@ export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Prom
   }
 }
 
-async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: number): Promise<{ characterName?: string } | null> {
+async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: number): Promise<{ characterName?: string; input?: StoredJobInput } | null> {
   const obj = await bucket.get(r2CtxKey(h3JobId));
-  if (!obj || obj.size > 4096) {
+  if (!obj || obj.size > 16384) {
     await obj?.body.cancel();
     return null;
   }
   try {
-    return await obj.json<{ characterName?: string }>();
+    return await obj.json<{ characterName?: string; input?: StoredJobInput }>();
   } catch {
     return null;
   }
@@ -244,8 +347,9 @@ export async function persistH3JobToR2(
   env: Env,
   baseUrl: string,
   cardCode: string,
-  job: Pick<H3UpstreamJob, "id" | "preset" | "workflow_id" | "prompt" | "width" | "height" | "seconds" | "has_poster" | "created_at">,
+  job: Pick<H3UpstreamJob, "id" | "preset" | "workflow_id" | "prompt" | "width" | "height" | "seconds" | "sampler_steps" | "interpolate" | "has_poster" | "created_at">,
   extraCharacter = "",
+  extraInput: unknown = null,
 ): Promise<StoredJobMeta | null> {
   const bucket = env.H3_MEDIA;
   if (!bucket) return null;
@@ -280,17 +384,26 @@ export async function persistH3JobToR2(
       }
     }
 
-    const storedCtx = extraCharacter ? null : await readJobCtxFromR2(bucket, job.id);
+    const storedCtx = await readJobCtxFromR2(bucket, job.id);
     const characterName = cleanCharacterName(extraCharacter || storedCtx?.characterName || "");
+    const input = sanitizeJobInput(storedCtx?.input) || sanitizeJobInput(extraInput) || null;
+    const workflowId = String(job.workflow_id || input?.workflow_id || "").slice(0, 256);
+    const samplerSteps = job.sampler_steps ?? input?.sampler_steps ?? null;
+    const interpolate = typeof job.interpolate === "boolean" ? job.interpolate
+      : (typeof input?.interpolate === "boolean" ? input.interpolate : null);
 
     const meta: StoredJobMeta = {
       h3JobId: job.id,
-      preset: job.preset || job.workflow_id || "standard",
+      preset: job.preset || job.workflow_id || input?.preset || input?.workflow_id || "standard",
+      ...(workflowId ? { workflowId } : {}),
       prompt: (job.prompt || "").slice(0, 16000),
       characterName,
-      width: job.width ?? null,
-      height: job.height ?? null,
-      seconds: job.seconds ?? null,
+      width: job.width ?? input?.width ?? null,
+      height: job.height ?? input?.height ?? null,
+      seconds: job.seconds ?? input?.seconds ?? null,
+      ...(samplerSteps !== null ? { samplerSteps } : {}),
+      ...(interpolate !== null ? { interpolate } : {}),
+      ...(input ? { input } : {}),
       hasPoster: hasSavedPoster,
       videoKey,
       videoBytes: (await bucket.head(videoKey))?.size ?? null,

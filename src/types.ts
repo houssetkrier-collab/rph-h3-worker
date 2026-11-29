@@ -61,14 +61,45 @@ export interface H3CreateJobPayload {
   video?: string;
 }
 
+export interface StoredJobImageMeta {
+  role?: string;
+  label?: string;
+  character?: string;
+  key?: string;
+  url?: string;
+  fromFrame?: boolean;
+}
+
+export interface StoredJobInput {
+  preset?: string;
+  workflow_id?: string;
+  width?: number;
+  height?: number;
+  seconds?: number;
+  sampler_steps?: number;
+  interpolate?: boolean;
+  images?: string[];
+  imageRoles?: string[];
+  imageMeta?: StoredJobImageMeta[];
+  ref_videos?: string[];
+  refVideoNames?: string[];
+  ref_audios?: string[];
+  refAudioNames?: string[];
+  video?: string;
+}
+
 export interface StoredJobMeta {
   h3JobId: number;
   preset: string;
+  workflowId?: string;
   prompt: string;
   characterName?: string;
   width: number | null;
   height: number | null;
   seconds: number | null;
+  samplerSteps?: number | null;
+  interpolate?: boolean | null;
+  input?: StoredJobInput;
   hasPoster: boolean;
   videoKey: string;
   videoBytes?: number | null;

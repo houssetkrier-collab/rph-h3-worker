@@ -1260,3 +1260,85 @@ test("chat-proxy redacts JSON-escaped user apiKey and R2 meta serialization guar
   assert.equal(lib.items[0].h3JobId, 88);
   assert.ok(lib.items[0].prompt.length > 5000);
 });
+
+test("R2 archive persists and restores full original generation parameters even without characterName or after upstream expiry", async (t) => {
+  const ctx = makeContext();
+  const bucket = makeBucket();
+  const r2Env = { ...env, H3_MEDIA: bucket };
+  let upstreamBody = null;
+  let expired = false;
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith("/api/v1/jobs") && init.method === "POST") {
+      upstreamBody = JSON.parse(init.body);
+      return Response.json({ job: { id: 91, status: "pending", preset: "standard_landscape", workflow_id: "wf-h3-v2", prompt: "雨夜长镜头" } });
+    }
+    if (pathname.endsWith("/api/v1/jobs/91/video")) {
+      return new Response(bytes, { status: 200, headers: { "Content-Type": "video/mp4", "Content-Length": String(bytes.length) } });
+    }
+    if (pathname.endsWith("/api/v1/jobs/91")) {
+      if (expired) return new Response("gone", { status: 404 });
+      return Response.json({
+        job: {
+          id: 91, status: "done", preset: "standard_landscape", workflow_id: "wf-h3-v2",
+          prompt: "雨夜长镜头", width: 1280, height: 720, seconds: 15, has_video: true, has_poster: false,
+        },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const createRes = await worker.fetch(req(api + "/jobs", withAuth(jsonBody({
+    preset: "standard_landscape",
+    workflow_id: "wf-h3-v2",
+    prompt: "雨夜长镜头",
+    width: 1280,
+    height: 720,
+    seconds: 15,
+    sampler_steps: 32,
+    interpolate: true,
+    images: ["img-1", "img-2"],
+    imageRoles: ["正面全身", "场景环境"],
+    imageMeta: [
+      { role: "正面全身", label: "林晚·正面全身", character: "林晚", url: "https://images.example/front.png" },
+      { role: "场景环境", label: "场景环境", url: "javascript:alert(1)" },
+    ],
+    ref_videos: ["vid-1"],
+    refVideoNames: ["motion.mp4"],
+    ref_audios: ["aud-1"],
+    refAudioNames: ["voice.mp3"],
+  }))), r2Env, ctx);
+  assert.equal(createRes.status, 200);
+  // Upstream H3 receives ONLY valid H3 payload fields, never UI metadata.
+  assert.equal(Object.hasOwn(upstreamBody, "imageRoles"), false);
+  assert.equal(Object.hasOwn(upstreamBody, "imageMeta"), false);
+  assert.equal(Object.hasOwn(upstreamBody, "refVideoNames"), false);
+
+  const persistRes = await worker.fetch(req(api + "/jobs/91/persist", withAuth(jsonBody({ characterName: "林晚" }))), r2Env, ctx);
+  assert.equal(persistRes.status, 200);
+  const persisted = await persistRes.json();
+  assert.equal(persisted.job.sampler_steps, 32);
+  assert.equal(persisted.job.interpolate, true);
+  assert.equal(persisted.job.workflow_id, "wf-h3-v2");
+  assert.deepEqual(persisted.input.images, ["img-1", "img-2"]);
+  assert.deepEqual(persisted.input.imageRoles, ["正面全身", "场景环境"]);
+  // Unsafe non-HTTPS imageMeta URL is stripped while valid HTTPS URL is preserved.
+  assert.equal(persisted.input.imageMeta[0].url, "https://images.example/front.png");
+  assert.equal(persisted.input.imageMeta[1].url, undefined);
+  assert.deepEqual(persisted.input.refVideoNames, ["motion.mp4"]);
+  assert.deepEqual(persisted.input.refAudioNames, ["voice.mp3"]);
+
+  expired = true;
+  const fallback = await (await worker.fetch(req(api + "/jobs/91", withAuth()), r2Env, ctx)).json();
+  assert.equal(fallback.storage, "r2");
+  assert.equal(fallback.job.sampler_steps, 32);
+  assert.equal(fallback.job.interpolate, true);
+  assert.equal(fallback.job.workflow_id, "wf-h3-v2");
+  assert.deepEqual(fallback.input.ref_audios, ["aud-1"]);
+
+  const lib = await (await worker.fetch(req(api + "/library", withAuth()), r2Env, ctx)).json();
+  assert.equal(lib.items.length, 1);
+  assert.equal(lib.items[0].samplerSteps, 32);
+  assert.equal(lib.items[0].interpolate, true);
+  assert.deepEqual(lib.items[0].input.imageRoles, ["正面全身", "场景环境"]);
+});
