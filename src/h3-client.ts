@@ -143,19 +143,32 @@ export class H3ApiError extends Error {
 }
 
 export function normalizeH3BaseUrl(raw?: string): string {
-  const url = new URL(raw?.trim() || DEFAULT_H3_BASE_URL);
+  let url: URL;
+  try {
+    url = new URL(raw?.trim() || DEFAULT_H3_BASE_URL);
+  } catch {
+    throw new H3ApiError(503, "invalid_h3_config", "H3 服务地址配置无效");
+  }
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
     throw new H3ApiError(503, "invalid_h3_config", "H3 服务地址配置无效");
   }
   return url.origin + url.pathname.replace(/\/+$/, "").replace(/\/(?:api\/v1|v1)$/i, "");
 }
 
-export function validateUserH3BaseUrl(raw?: string): string {
+export function validateUserH3BaseUrl(raw?: string, siteOrigin = ""): string {
   const text = (raw ?? "").trim();
   if (!text) return "";
+  let parsed: URL;
   try {
-    const parsed = assertSafeExternalImageUrl(text);
+    parsed = assertSafeExternalImageUrl(text);
     if (parsed.search || parsed.hash) throw new Error();
+  } catch {
+    throw new H3ApiError(400, "invalid_base_url", "H3 接口地址需为有效的公网 HTTPS 域名");
+  }
+  if (siteOrigin && parsed.origin === siteOrigin) {
+    throw new H3ApiError(400, "invalid_base_url", "不能将当前站点地址作为 H3 接口地址");
+  }
+  try {
     return normalizeH3BaseUrl(parsed.href);
   } catch {
     throw new H3ApiError(400, "invalid_base_url", "H3 接口地址需为有效的公网 HTTPS 域名");
@@ -479,7 +492,9 @@ export function assertSafeExternalImageUrl(rawUrl: string): URL {
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
     host.endsWith(".home.arpa") ||
+    host.endsWith(".onion") ||
     !host.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
     /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ||
     host.includes(":")

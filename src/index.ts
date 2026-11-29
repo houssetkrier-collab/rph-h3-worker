@@ -15,6 +15,7 @@ import {
   assertSafeExternalImageUrl,
   cancelH3Job,
   createH3Job,
+  DEFAULT_H3_BASE_URL,
   deleteH3Job,
   fetchH3Media,
   fetchH3Presets,
@@ -129,13 +130,16 @@ function buildJobPayload(body: Record<string, unknown>): H3CreateJobPayload {
   return payload;
 }
 
-async function externalImage(rawUrl: string): Promise<{ file: Blob; filename: string }> {
+async function externalImage(rawUrl: string, siteOrigin = ""): Promise<{ file: Blob; filename: string }> {
   const maxBytes = H3_UPLOAD_MAX_BYTES.image;
   const tooLarge = () => new H3ApiError(413, "file_too_large", "参考图片最大为 20 MB");
   const unavailable = () => new H3ApiError(502, "image_fetch_failed", "无法读取外部图片");
   const signal = AbortSignal.timeout(20_000);
   let url = assertSafeExternalImageUrl(rawUrl);
   for (let hop = 0; hop <= 4; hop++) {
+    if (siteOrigin && url.origin === siteOrigin) {
+      throw new H3ApiError(400, "unsafe_host", "站内参考图请直接上传");
+    }
     const response = await fetch(url, { redirect: "manual", signal }).catch(() => { throw unavailable(); });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();
@@ -176,14 +180,14 @@ async function externalImage(rawUrl: string): Promise<{ file: Blob; filename: st
   throw unavailable();
 }
 
-async function upload(request: Request, baseUrl: string, cardCode: string) {
+async function upload(request: Request, baseUrl: string, cardCode: string, siteOrigin = "") {
   const contentType = (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
   if (contentType === "application/json") {
     const body = await readJsonObject(request);
     if (body.kind !== "image" || typeof body.imageUrl !== "string") {
       throw new H3ApiError(400, "invalid_upload", "请提供 HTTPS 图片链接和 image 类型");
     }
-    return uploadH3Asset(baseUrl, cardCode, { ...await externalImage(body.imageUrl), kind: "image" });
+    return uploadH3Asset(baseUrl, cardCode, { ...await externalImage(body.imageUrl, siteOrigin), kind: "image" });
   }
   if (contentType === "multipart/form-data") {
     return uploadMultipartToH3(request, baseUrl, cardCode);
@@ -289,9 +293,17 @@ async function readMedia(
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "X-Content-Type-Options": "nosniff",
   });
-  for (const name of ["Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]) {
+  const allowedHeaders: Record<string, RegExp> = {
+    "Content-Range": /^bytes (?:\d+-\d+|\*)\/(?:\d+|\*)$/i,
+    "Accept-Ranges": /^(?:bytes|none)$/i,
+    "ETag": /^(?:W\/)?"[!#-~]*"$/,
+    "Last-Modified": /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/,
+  };
+  for (const [name, format] of Object.entries(allowedHeaders)) {
     const value = response.headers.get(name);
-    if (value && redact(value, env) === value) headers.set(name, value);
+    if (value && format.test(value) && redact(value, env, cardCode) === value && !/(?:\/\/|%2f%2f|[?&].*=)/i.test(value)) {
+      headers.set(name, value);
+    }
   }
   if (response.status !== 416 && !response.headers.has("Content-Encoding")) {
     const length = response.headers.get("Content-Length");
@@ -327,13 +339,11 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     const rawCookieBase = readDecodedCookieValue(cookieHeader, BASE_COOKIE_NAME);
     let cookieBase = "";
     if (rawCookieBase) {
-      try { cookieBase = validateUserH3BaseUrl(rawCookieBase); } catch { cookieBase = ""; }
+      try { cookieBase = validateUserH3BaseUrl(rawCookieBase, url.origin); } catch { cookieBase = ""; }
     }
-    const cardCode = cookieCard || envCard;
-    activeSecret = cardCode;
-    const cardSource = cookieCard ? "local" : envCard ? "server" : "none";
+    activeSecret = cookieCard || envCard;
     const secure = url.protocol === "https:";
-    const defaultBaseUrl = normalizeH3BaseUrl(env.H3_BASE_URL ?? "");
+    const resolveDefaultBase = () => normalizeH3BaseUrl(env.H3_BASE_URL ?? "");
 
     if (method !== "GET" && method !== "HEAD") {
       const origin = request.headers.get("Origin");
@@ -344,12 +354,19 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     if (method === "GET" && path === "/__h3/api/status") {
       const authed = await isRequestAuthorized(request, env);
+      let defaultBaseUrl = DEFAULT_H3_BASE_URL;
+      if (authed) {
+        try { defaultBaseUrl = resolveDefaultBase(); } catch { defaultBaseUrl = DEFAULT_H3_BASE_URL; }
+      }
+      const hasCustomBase = Boolean(cookieBase && cookieBase !== defaultBaseUrl);
+      const statusCard = hasCustomBase ? cookieCard : (cookieCard || envCard);
+      const statusSource = cookieCard ? "local" : (!hasCustomBase && envCard) ? "server" : "none";
       return json({
         authRequired: Boolean(accessToken),
         authenticated: authed,
-        cardConfigured: Boolean(cardCode),
-        cardSource,
-        baseUrl: authed ? (cookieBase || defaultBaseUrl) : defaultBaseUrl,
+        cardConfigured: Boolean(statusCard),
+        cardSource: statusSource,
+        baseUrl: authed ? (cookieBase || defaultBaseUrl) : DEFAULT_H3_BASE_URL,
         defaultBaseUrl,
         serverCardConfigured: Boolean(envCard),
         r2Enabled: Boolean(env.H3_MEDIA),
@@ -370,6 +387,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     if (!await isRequestAuthorized(request, env)) return errorResponse(401, "unauthorized", "请先输入访问口令");
 
+    const defaultBaseUrl = resolveDefaultBase();
     if ((path === "/__h3/api/config" || path === "/__h3/api/card") && (method === "POST" || method === "DELETE")) {
       const body = method === "DELETE" ? { clear: true } : await readJsonObject(request);
       const clearAll = method === "DELETE" || body.clear === true ||
@@ -397,11 +415,15 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       if (nextCard && (nextCard.length > 512 || /[\r\n\0]/.test(nextCard))) {
         return errorResponse(400, "invalid_card", "卡密格式无效");
       }
-      const effectiveCard = nextCard || cardCode;
-      if (!effectiveCard) return errorResponse(400, "invalid_card", "请填写 H3 卡密");
-      activeSecret = effectiveCard;
-      const validatedBase = typeof body.baseUrl === "string" ? validateUserH3BaseUrl(body.baseUrl) : cookieBase;
+      const validatedBase = typeof body.baseUrl === "string" ? validateUserH3BaseUrl(body.baseUrl, url.origin) : cookieBase;
       const effectiveBase = validatedBase || defaultBaseUrl;
+      const isCustomBase = effectiveBase !== defaultBaseUrl;
+      // 严禁把服务端环境变量 H3_CARD_CODE 发往用户自定义域名。
+      const effectiveCard = isCustomBase ? (nextCard || cookieCard) : (nextCard || cookieCard || envCard);
+      if (!effectiveCard) {
+        return errorResponse(400, "invalid_card", isCustomBase ? "使用自定义 H3 接口地址时请填写对应的 H3 卡密" : "请填写 H3 卡密");
+      }
+      activeSecret = effectiveCard;
       let verified;
       try {
         verified = await fetchH3Presets(effectiveBase, effectiveCard, true, true);
@@ -427,9 +449,12 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
 
     const baseUrl = cookieBase || defaultBaseUrl;
+    const hasCustomBase = baseUrl !== defaultBaseUrl;
+    const runtimeCard = hasCustomBase ? cookieCard : (cookieCard || envCard);
+    activeSecret = runtimeCard;
     const requireCard = () => {
-      if (!cardCode) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
-      return cardCode;
+      if (!runtimeCard) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
+      return runtimeCard;
     };
     const bucket = env.H3_MEDIA;
     if (method === "GET" && path === "/__h3/api/library") {
@@ -449,7 +474,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       return h3Json(await fetchH3Presets(baseUrl, requireCard(), fresh), env, activeSecret);
     }
     if (method === "POST" && path === "/__h3/api/uploads") {
-      return h3Json(await upload(request, baseUrl, requireCard()), env, activeSecret);
+      return h3Json(await upload(request, baseUrl, requireCard(), url.origin), env, activeSecret);
     }
     if (method === "POST" && path === "/__h3/api/jobs") {
       const body = await readJsonObject(request);
@@ -472,7 +497,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       const id = Number(jobPath[1]);
       const action = jobPath[2];
       if (method === "GET" && !action) {
-        return h3Json(await readJob(env, ctx, baseUrl, cardCode, id), env, activeSecret);
+        return h3Json(await readJob(env, ctx, baseUrl, runtimeCard, id), env, activeSecret);
       }
       if (method === "POST" && action === "cancel") {
         if (bucket && await isJobDeletedFromR2(bucket, id)) return errorResponse(404, "job_deleted", "任务已删除");
@@ -491,14 +516,14 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         }
         const body = await readJsonObject(request).catch(() => ({} as Record<string, unknown>));
         const charName = cleanCharacterName(body.characterName);
-        const meta = await persistH3JobToR2(env, baseUrl, cardCode, job, charName);
+        const meta = await persistH3JobToR2(env, baseUrl, runtimeCard, job, charName);
         return h3Json(jobDetails({ ...job, has_poster: meta?.hasPoster ?? false }, true, meta?.characterName ?? charName), env, activeSecret);
       }
       if (method === "DELETE" && !action) {
         if (bucket) await deleteJobFromR2(bucket, id);
-        if (cardCode) {
+        if (runtimeCard) {
           try {
-            await deleteH3Job(baseUrl, cardCode, id);
+            await deleteH3Job(baseUrl, runtimeCard, id);
           } catch (error) {
             if (!(bucket && error instanceof H3ApiError && error.code === "h3_auth_failed")) throw error;
           }
@@ -513,7 +538,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     if (mediaPath && Number.isSafeInteger(Number(mediaPath[1])) && (method === "GET" || method === "HEAD")) {
       const kind = url.searchParams.get("kind") ?? "video";
       if (kind !== "video" && kind !== "poster") return errorResponse(400, "invalid_media_kind", "媒体类型无效");
-      return await readMedia(request, baseUrl, cardCode, Number(mediaPath[1]), kind, url.searchParams.get("download") === "1", env);
+      return await readMedia(request, baseUrl, runtimeCard, Number(mediaPath[1]), kind, url.searchParams.get("download") === "1", env);
     }
     return errorResponse(404, "not_found", "接口不存在");
   } catch (error) {

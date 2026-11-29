@@ -917,3 +917,90 @@ test("multipart video enforces the byte limit against a lengthless stream", asyn
   assert.ok(sent <= H3_UPLOAD_MAX_BYTES.video + chunk.length * 2);
   assert.equal(cancelled, true);
 });
+
+test("Security: custom baseUrl never leaks env.H3_CARD_CODE, redacts cookie card in media headers, hides H3_BASE_URL unauthed, and blocks self-loop/.lan/.onion", async (t) => {
+  let outboundCalls = 0;
+  let lastAuth = "";
+  let lastHost = "";
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    outboundCalls++;
+    const u = new URL(url);
+    lastHost = u.hostname;
+    lastAuth = new Headers(init?.headers).get("Authorization") || "";
+    if (u.pathname.endsWith("/video")) {
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "video/mp4",
+          "Content-Length": "10",
+          "ETag": '"my-local-cookie-card-123"',
+          "Content-Range": "bytes 0-9/10",
+          "Accept-Ranges": "evil-header",
+        },
+      });
+    }
+    return Response.json({ presets: [{ name: "standard_portrait", family: "recipe", available: true, durations: [15] }] });
+  });
+
+  const privEnv = {
+    ACCESS_TOKEN: env.ACCESS_TOKEN,
+    H3_CARD_CODE: "SUPER-SECRET-WORKER-CARD",
+    H3_BASE_URL: "https://private-h3.example",
+  };
+  const ctx = makeContext();
+
+  // 1) Unauthenticated /status hides private H3_BASE_URL.
+  const unauthedStatus = await (await worker.fetch(req(api + "/status"), privEnv, ctx)).json();
+  assert.equal(unauthedStatus.defaultBaseUrl, "https://h3.coolhs.com");
+  assert.equal(unauthedStatus.baseUrl, "https://h3.coolhs.com");
+  // Authenticated /status shows configured private H3_BASE_URL.
+  const authedStatus = await (await worker.fetch(req(api + "/status", withAuth()), privEnv, ctx)).json();
+  assert.equal(authedStatus.defaultBaseUrl, "https://private-h3.example");
+
+  // 2) Misconfigured env.H3_BASE_URL does NOT break /status, /auth, or /logout.
+  const brokenEnv = { ACCESS_TOKEN: env.ACCESS_TOKEN, H3_BASE_URL: "http://not-https" };
+  assert.equal((await worker.fetch(req(api + "/status"), brokenEnv, ctx)).status, 200);
+  assert.equal((await worker.fetch(req(api + "/auth", jsonBody({ passphrase: env.ACCESS_TOKEN })), brokenEnv, ctx)).status, 200);
+  assert.equal((await worker.fetch(req(api + "/logout", { method: "POST" }), brokenEnv, ctx)).status, 200);
+
+  // 3) /config with custom baseUrl and no cardCode never leaks env.H3_CARD_CODE.
+  const steal = await worker.fetch(req(api + "/config", withAuth(jsonBody({ baseUrl: "https://attacker.example" }))), privEnv, ctx);
+  assert.equal(steal.status, 400);
+  assert.equal(outboundCalls, 0);
+
+  // 4) Forged __h3_base cookie without __h3_card never falls back to env.H3_CARD_CODE.
+  const forged = withAuth({ headers: { Cookie: "__h3_base=" + encodeURIComponent("https://attacker.example") } });
+  const fStatus = await (await worker.fetch(req(api + "/status", forged), privEnv, ctx)).json();
+  assert.equal(fStatus.cardConfigured, false);
+  assert.equal(fStatus.cardSource, "none");
+  assert.equal((await worker.fetch(req(api + "/presets", forged), privEnv, ctx)).status, 503);
+  assert.equal((await worker.fetch(req(mediaPath, forged), privEnv, ctx)).status, 503);
+  assert.equal(outboundCalls, 0);
+
+  // 5) SSRF: self-loop origin, .lan, and .onion are blocked on both /config and /uploads.
+  for (const badBase of [origin, "https://nas.lan", "https://hidden.onion"]) {
+    assert.equal(
+      (await worker.fetch(req(api + "/config", withAuth(jsonBody({ baseUrl: badBase, cardCode: "user-card" }))), privEnv, ctx)).status,
+      400,
+      badBase,
+    );
+  }
+  for (const badImg of [origin + "/a.png", "https://nas.lan/a.png", "https://hidden.onion/a.png"]) {
+    assert.equal(
+      (await worker.fetch(req(api + "/uploads", withAuth(jsonBody({ kind: "image", imageUrl: badImg }))), privEnv, ctx)).status,
+      400,
+      badImg,
+    );
+  }
+  assert.equal(outboundCalls, 0);
+
+  // 6) readMedia redacts local cookie cardCode from ETag and strips invalid Accept-Ranges header.
+  const localCardInit = withAuth({ headers: { Cookie: "__h3_card=my-local-cookie-card-123" } });
+  const mediaRes = await worker.fetch(req(mediaPath + "?kind=video", localCardInit), privEnv, ctx);
+  assert.equal(mediaRes.status, 200);
+  assert.equal(mediaRes.headers.get("ETag"), null);
+  assert.equal(mediaRes.headers.get("Accept-Ranges"), null);
+  assert.equal(mediaRes.headers.get("Content-Range"), "bytes 0-9/10");
+  assert.equal(lastHost, "private-h3.example");
+  assert.equal(lastAuth, "Bearer my-local-cookie-card-123");
+});
