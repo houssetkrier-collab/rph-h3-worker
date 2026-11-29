@@ -370,7 +370,7 @@ test("compilation reports settings, authorization errors, and can stop or time o
     setup(window) {
       const realSetTimeout = window.setTimeout;
       window.setTimeout = (callback, delay, ...args) => {
-        if (delay === 60_000) {
+        if (delay === 150_000) {
           runTimeout = callback;
           return realSetTimeout(() => {}, delay);
         }
@@ -411,7 +411,7 @@ test("compilation reports settings, authorization errors, and can stop or time o
   runTimeout();
   await settleAddon();
   assert.equal(timedOut.aborted, true);
-  assert.match($("#notice").textContent, /超时（60 秒）/);
+  assert.match($("#notice").textContent, /超时（150 秒）/);
   assert.equal($("#compile").textContent, "✨ AI 生成分镜");
 });
 
@@ -724,6 +724,27 @@ test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after e
   assert.equal((await run(api + "/jobs/42")).status, 404);
   assert.equal((await run(mediaPath)).status, 404);
   assert.deepEqual((await (await run(api + "/library")).json()).items, []);
+});
+
+test("H3 job persistence preserves a 10,500-character prompt in R2 and the library", async (t) => {
+  const prompt = "镜".repeat(10_500);
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), { ...env, H3_MEDIA: bucket }, ctx);
+  await bucket.put(r2VideoKey(id), bytes);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(new URL(url).pathname, "/api/v1/jobs/" + id);
+    return Response.json({ job: { id, status: "done", has_video: true, prompt } });
+  });
+
+  const saved = await run(api + "/jobs/" + id + "/persist", jsonBody({}));
+  assert.equal(saved.status, 200);
+  const meta = await (await bucket.get(r2MetaKey(id))).json();
+  assert.equal(meta.prompt, prompt);
+
+  const library = await run(api + "/library");
+  assert.equal(library.status, 200);
+  assert.deepEqual((await library.json()).items, [meta]);
 });
 
 test("DELETE still cleans R2 archive cleanly when upstream H3 returns 401 (expired/changed card)", async (t) => {

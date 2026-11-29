@@ -176,7 +176,7 @@ export async function isJobPersistedInR2(bucket: R2Bucket, h3JobId: number): Pro
 
 export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Promise<StoredJobMeta | null> {
   const obj = await bucket.get(r2MetaKey(h3JobId));
-  if (!obj || obj.customMetadata?.deleted === "1" || obj.size > 8192) {
+  if (!obj || obj.customMetadata?.deleted === "1" || obj.size > 65536) {
     await obj?.body.cancel();
     return null;
   }
@@ -265,7 +265,7 @@ export async function persistH3JobToR2(
     const meta: StoredJobMeta = {
       h3JobId: job.id,
       preset: job.preset || job.workflow_id || "standard",
-      prompt: (job.prompt || "").slice(0, 2000),
+      prompt: (job.prompt || "").slice(0, 16000),
       characterName,
       width: job.width ?? null,
       height: job.height ?? null,
