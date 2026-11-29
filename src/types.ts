@@ -65,6 +65,7 @@ export interface StoredJobMeta {
   h3JobId: number;
   preset: string;
   prompt: string;
+  characterName?: string;
   width: number | null;
   height: number | null;
   seconds: number | null;
@@ -73,4 +74,11 @@ export interface StoredJobMeta {
   posterKey: string | null;
   createdAt: string;
   persistedAt: string;
+}
+
+export interface LibraryPage {
+  items: StoredJobMeta[];
+  totalCount: number;
+  hasMore: boolean;
+  nextCursor: number | null;
 }

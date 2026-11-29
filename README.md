@@ -8,7 +8,7 @@
 > - **同系列整合版**：如使用带云同步和 R2 图库的魔改版，可查看基于 **[cy-2-u/rp](https://github.com/cy-2-u/rp)** 开发的 Fork：**[houssetkrier-collab/rp](https://github.com/houssetkrier-collab/rp)**。
 > - **开源协议（严禁商用）**：本项目严格遵循 **[CC BY-NC 4.0（署名-非商业性使用 4.0 国际许可协议）](LICENSE)**。**必须署名，并明确禁止任何形式的商业化使用（包括收费服务、付费打包售卖、广告盈利等）。**
 
-这个 Cloudflare Worker 代理 RP-Hub，在首页注入适配手机的 H3 视频面板，并通过同源接口处理任务、素材和视频播放。绑定私有 R2 后，可在 H3 成片过期后继续播放和下载。
+这个 Cloudflare Worker 代理 RP-Hub，以原生浅/深双主题方式融入 H3 视频工作台（无悬浮球），并通过同源接口处理任务、素材与视频播放。前端直接填自己的 H3 接口地址与卡密，实时验真后仅存当前浏览器 `HttpOnly` Cookie；绑定私有 R2 后，成片长期归档并支持分页与按角色筛选。
 
 ## 安装与部署
 
@@ -25,23 +25,25 @@ npx wrangler login
 npx wrangler r2 bucket create rph-h3-media
 ```
 
-先设置 `ACCESS_TOKEN` 作为 H3 面板访问口令，再设置 `H3_CARD_CODE` 作为上游 H3 卡密。首次设置时，如 Wrangler 提示创建 Worker，确认后继续。口令解锁后在当前站点有效 30 天。省略 `ACCESS_TOKEN` 时，能访问此 Worker 的用户都能调用 H3 接口。
+如需给 Worker 站点加访问口令，可设置 `ACCESS_TOKEN`（口令解锁后在当前站点有效 30 天）。`H3_CARD_CODE` 与 `H3_BASE_URL` 均为**可选兜底变量**——不设环境变量时，用户打开页面在 H3 工作台顶部直接填写自己的 H3 接口地址（默认 `https://h3.coolhs.com`）与卡密即可实时验真使用。
 
 ```sh
 npx wrangler secret put ACCESS_TOKEN
-npx wrangler secret put H3_CARD_CODE
+# 可选：若希望服务端默认提供卡密，再额外执行下行
+# npx wrangler secret put H3_CARD_CODE
 pnpm run deploy
 ```
 
 绑定自定义域名时，在 Cloudflare 控制台打开 **Workers & Pages → rph-h3-worker → Settings → Domains & Routes → Add → Custom Domain**。选择账号下已接入 Cloudflare 的域名，例如 `rp.example.com`。Cloudflare 会创建所需的 DNS 记录和证书。详见 [Workers 自定义域名文档](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)。
 
-## 手机使用
+## 使用方式
 
-1. 打开 Worker 地址，点右下角 **🎬 H3**、聊天消息操作栏的 **🎬**，或生成图片上的 **动起来**。首次使用时输入访问口令。
-2. 选择竖屏或横屏预设，填写画面描述或点 **✨ AI 生成分镜**。从消息打开时会带入正文和消息图片。消息没有图片时默认带入角色头像，也可以从参考图区移除。用 **动起来** 打开时，插图会成为 `@图片1`。
-3. 分镜会结合当前剧情、最近两条消息的简短前情和参考图标签生成提示词。可选 **当前模型** 或 **快速模型**，也可点 **撤销** 恢复原提示词。浏览器直接请求 RP-Hub 已配置的聊天 API，API 密钥只用于该请求，无需新增 Worker 密钥。
-4. 单张参考图上限为 20 MB。提交后在 **成片** 查看进度。
-5. 生成后可直接播放或下载到本地。绑定 R2 时，面板查询到任务完成后会触发后台保存。若仍未显示 **已存 R2**，可点 **存到 R2**。未存 R2 的上游成片约三天后过期，请在过期前下载或保存。
+1. 打开 Worker 地址，在侧边导航点击 **「H3 视频」**、聊天消息操作栏的原生小图标、插图左下角的 **「动起来」**，或在聊天正文中 **划选任意片段点「拍这段」** 打开工作台。
+2. 首次使用时在顶部填入 **H3 接口地址**（默认 `https://h3.coolhs.com`）与 **H3 卡密**，点 **「测试并保存」** 实时验真并存入当前浏览器 `HttpOnly` Cookie。
+3. 支持双轨高还原分镜（显式兼容原站 NSFW 场景）：
+   - **随文高光分镜（默认关闭）**：在工作台点开开关即可注册 RP-Hub 原生 **`H3 视频分镜`** 预设，仅在动作/情感高光时末尾附带 `h3video###...###` 原生分镜卡，点「打开工作台确认」核对后生成；
+   - **按需忠实编译**：支持还原度、视角（含第一人称 POV）、对白、画风、聚焦提示及可选的 **独立分镜 API 地址/密钥/模型覆盖**。
+4. 支持参考图语义标签切换（`人物外观` / `构图插图` / `场景环境` / `服装道具`）与折叠区可选参考音视频上传；成片支持 R2 长期归档、游标分页与按角色筛选。
 
 ## 首次迁移 RP-Hub 数据
 

@@ -1,5 +1,5 @@
 import { fetchH3Media, H3ApiError, isMediaType, mediaContentType } from "./h3-client.ts";
-import type { Env, H3UpstreamJob, StoredJobMeta } from "./types.ts";
+import type { Env, H3UpstreamJob, LibraryPage, StoredJobMeta } from "./types.ts";
 
 export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
 export const MAX_POSTER_BYTES = 16 * 1024 * 1024;
@@ -15,6 +15,14 @@ export function r2PosterKey(h3JobId: number): string {
 
 export function r2MetaKey(h3JobId: number): string {
   return `h3/jobs/${h3JobId}/meta.json`;
+}
+
+export function r2CtxKey(h3JobId: number): string {
+  return `h3/jobs/${h3JobId}/ctx.json`;
+}
+
+export function cleanCharacterName(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().slice(0, 96) : "";
 }
 
 export interface ParsedByteRange {
@@ -180,11 +188,43 @@ export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Prom
   }
 }
 
+async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: number): Promise<{ characterName?: string } | null> {
+  const obj = await bucket.get(r2CtxKey(h3JobId));
+  if (!obj || obj.size > 4096) {
+    await obj?.body.cancel();
+    return null;
+  }
+  try {
+    return await obj.json<{ characterName?: string }>();
+  } catch {
+    return null;
+  }
+}
+
+async function runPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  let next = 0;
+  let error: unknown;
+  const results = new Array<R>(items.length);
+  await Promise.all(Array.from({ length: Math.min(items.length, limit) }, async () => {
+    while (next < items.length && error === undefined) {
+      const i = next++;
+      try {
+        results[i] = await fn(items[i]);
+      } catch (e) {
+        error ??= e;
+      }
+    }
+  }));
+  if (error !== undefined) throw error;
+  return results;
+}
+
 export async function persistH3JobToR2(
   env: Env,
   baseUrl: string,
   cardCode: string,
   job: Pick<H3UpstreamJob, "id" | "preset" | "workflow_id" | "prompt" | "width" | "height" | "seconds" | "has_poster" | "created_at">,
+  extraCharacter = "",
 ): Promise<StoredJobMeta | null> {
   const bucket = env.H3_MEDIA;
   if (!bucket) return null;
@@ -195,96 +235,126 @@ export async function persistH3JobToR2(
   const deleted = () => new H3ApiError(404, "job_deleted", "任务已删除");
   if (await isJobDeletedFromR2(bucket, job.id)) throw deleted();
 
-  // Skip if video already exists in R2
-  const existingVideo = await bucket.head(videoKey);
-  if (!existingVideo?.size) {
-    const videoRes = await fetchH3Media(baseUrl, cardCode, job.id, "video", true);
-    await putMediaResponseToR2(bucket, videoKey, videoRes, "video", MAX_VIDEO_BYTES);
-  }
+  try {
+    // Skip if video already exists in R2
+    const existingVideo = await bucket.head(videoKey);
+    if (!existingVideo?.size) {
+      const videoRes = await fetchH3Media(baseUrl, cardCode, job.id, "video", true);
+      await putMediaResponseToR2(bucket, videoKey, videoRes, "video", MAX_VIDEO_BYTES);
+    }
 
-  let hasSavedPoster = false;
-  if (job.has_poster) {
-    const existingPoster = await bucket.head(posterKey);
-    if (existingPoster) {
-      hasSavedPoster = true;
-    } else {
-      try {
-        const posterRes = await fetchH3Media(baseUrl, cardCode, job.id, "poster");
-        await putMediaResponseToR2(bucket, posterKey, posterRes, "poster", MAX_POSTER_BYTES);
+    let hasSavedPoster = false;
+    if (job.has_poster) {
+      const existingPoster = await bucket.head(posterKey);
+      if (existingPoster) {
         hasSavedPoster = true;
-      } catch {
-        // Poster failure should not fail video persistence
+      } else {
+        try {
+          const posterRes = await fetchH3Media(baseUrl, cardCode, job.id, "poster");
+          await putMediaResponseToR2(bucket, posterKey, posterRes, "poster", MAX_POSTER_BYTES);
+          hasSavedPoster = true;
+        } catch {
+          // Poster failure should not fail video persistence
+        }
       }
     }
-  }
 
-  const meta: StoredJobMeta = {
-    h3JobId: job.id,
-    preset: job.preset || job.workflow_id || "standard",
-    prompt: (job.prompt || "").slice(0, 2000),
-    width: job.width ?? null,
-    height: job.height ?? null,
-    seconds: job.seconds ?? null,
-    hasPoster: hasSavedPoster,
-    videoKey,
-    posterKey: hasSavedPoster ? posterKey : null,
-    createdAt: job.created_at || new Date().toISOString(),
-    persistedAt: new Date().toISOString(),
-  };
+    const storedCtx = extraCharacter ? null : await readJobCtxFromR2(bucket, job.id);
+    const characterName = cleanCharacterName(extraCharacter || storedCtx?.characterName || "");
 
-  const published = await bucket.put(metaKey, JSON.stringify(meta), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-    onlyIf: { etagDoesNotMatch: "*" },
-  });
-  if (published) return meta;
-  if (await isJobDeletedFromR2(bucket, job.id)) {
-    await bucket.delete([videoKey, posterKey]);
-    throw deleted();
+    const meta: StoredJobMeta = {
+      h3JobId: job.id,
+      preset: job.preset || job.workflow_id || "standard",
+      prompt: (job.prompt || "").slice(0, 2000),
+      characterName,
+      width: job.width ?? null,
+      height: job.height ?? null,
+      seconds: job.seconds ?? null,
+      hasPoster: hasSavedPoster,
+      videoKey,
+      posterKey: hasSavedPoster ? posterKey : null,
+      createdAt: job.created_at || new Date().toISOString(),
+      persistedAt: new Date().toISOString(),
+    };
+
+    const published = await bucket.put(metaKey, JSON.stringify(meta), {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+      onlyIf: { etagDoesNotMatch: "*" },
+    });
+    if (published) return meta;
+    if (await isJobDeletedFromR2(bucket, job.id)) throw deleted();
+    return await readJobMetaFromR2(bucket, job.id) ?? meta;
+  } finally {
+    if (await isJobDeletedFromR2(bucket, job.id)) {
+      await bucket.delete([videoKey, posterKey, r2CtxKey(job.id)]);
+      throw deleted();
+    }
   }
-  return await readJobMetaFromR2(bucket, job.id) ?? meta;
 }
 
 export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: number): Promise<void> {
   // A tombstone also prevents an in-flight auto-save from republishing a deleted job.
   await bucket.put(r2MetaKey(h3JobId), "", { customMetadata: { deleted: "1" } });
-  await bucket.delete([r2VideoKey(h3JobId), r2PosterKey(h3JobId)]);
+  await bucket.delete([r2VideoKey(h3JobId), r2PosterKey(h3JobId), r2CtxKey(h3JobId)]);
 }
 
-export async function listR2Library(bucket: R2Bucket, limit = 30): Promise<StoredJobMeta[]> {
-  const metas: StoredJobMeta[] = [];
+export async function listR2Library(
+  bucket: R2Bucket,
+  options: { limit?: number; cursor?: number | null; character?: string } = {},
+): Promise<LibraryPage> {
+  const limit = Math.min(30, Math.max(1, Number.isSafeInteger(options.limit) ? Number(options.limit) : 20));
+  const afterCursor = Number.isSafeInteger(options.cursor) && Number(options.cursor) > 0 ? Number(options.cursor) : null;
+  const characterFilter = cleanCharacterName(options.character || "");
   let cursor: string | undefined;
-  const metaKeys: string[] = [];
+  const ids: number[] = [];
 
-  // Scan keys under h3/jobs/ to gather meta.json files (bounded to prevent runaway listing)
-  for (let page = 0; page < 5; page++) {
+  for (let page = 0; page < 10; page++) {
     const listed = await bucket.list({
       prefix: "h3/jobs/",
       cursor,
-      limit: 500,
+      limit: 1000,
     });
     for (const item of listed.objects) {
-      if (/^h3\/jobs\/[1-9]\d*\/meta\.json$/.test(item.key) && item.size > 0) {
-        metaKeys.push(item.key);
+      const m = /^h3\/jobs\/([1-9]\d*)\/meta\.json$/.exec(item.key);
+      if (m && item.size > 0 && Number.isSafeInteger(Number(m[1]))) {
+        ids.push(Number(m[1]));
       }
     }
     if (!listed.truncated || !listed.cursor) break;
     cursor = listed.cursor;
   }
 
-  // Sort by numeric jobId descending so newest jobs come first
-  metaKeys.sort((a, b) => {
-    const idA = Number(/^h3\/jobs\/(\d+)\/meta\.json$/.exec(a)?.[1] ?? "0");
-    const idB = Number(/^h3\/jobs\/(\d+)\/meta\.json$/.exec(b)?.[1] ?? "0");
-    return idB - idA;
-  });
+  ids.sort((a, b) => b - a);
+  const eligible = afterCursor ? ids.filter((id) => id < afterCursor) : ids;
 
-  const sliced = metaKeys.slice(0, limit);
-  const loaded = await Promise.all(sliced.map((key) => readJobMetaFromR2(bucket, Number(key.split("/")[2]))));
-
-  for (const item of loaded) {
-    if (item) metas.push(item);
+  if (!characterFilter) {
+    const pageIds = eligible.slice(0, limit);
+    const loaded = await runPool(pageIds, 6, (id) => readJobMetaFromR2(bucket, id));
+    const items = loaded.filter((item): item is StoredJobMeta => item !== null);
+    const hasMore = eligible.length > limit;
+    return { items, totalCount: ids.length, hasMore, nextCursor: hasMore && pageIds.length ? pageIds[pageIds.length - 1] : null };
   }
-  return metas;
+
+  const items: StoredJobMeta[] = [];
+  let scanned = 0;
+  let lastScannedId: number | null = null;
+  const maxReads = 35;
+  for (let offset = 0; offset < eligible.length && items.length < limit && scanned < maxReads;) {
+    const batch = eligible.slice(offset, offset + Math.min(6, limit - items.length + 2, maxReads - scanned));
+    offset += batch.length;
+    scanned += batch.length;
+    const loaded = await runPool(batch, 6, (id) => readJobMetaFromR2(bucket, id));
+    for (let i = 0; i < batch.length; i++) {
+      lastScannedId = batch[i];
+      const meta = loaded[i];
+      if (meta && cleanCharacterName(meta.characterName || "") === characterFilter) {
+        items.push(meta);
+        if (items.length >= limit) break;
+      }
+    }
+  }
+  const hasMore = Boolean(lastScannedId && eligible.some((id) => id < lastScannedId!));
+  return { items, totalCount: ids.length, hasMore, nextCursor: hasMore ? lastScannedId : null };
 }
 
 export async function serveR2Media(

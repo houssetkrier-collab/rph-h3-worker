@@ -150,6 +150,18 @@ export function normalizeH3BaseUrl(raw?: string): string {
   return url.origin + url.pathname.replace(/\/+$/, "").replace(/\/(?:api\/v1|v1)$/i, "");
 }
 
+export function validateUserH3BaseUrl(raw?: string): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "";
+  try {
+    const parsed = assertSafeExternalImageUrl(text);
+    if (parsed.search || parsed.hash) throw new Error();
+    return normalizeH3BaseUrl(parsed.href);
+  } catch {
+    throw new H3ApiError(400, "invalid_base_url", "H3 接口地址需为有效的公网 HTTPS 域名");
+  }
+}
+
 function apiUrl(baseUrl: string, path: string): string {
   return `${normalizeH3BaseUrl(baseUrl)}/api/v1${path.startsWith("/") ? path : `/${path}`}`;
 }
@@ -259,21 +271,49 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
   return [...preferredList.map((entry) => entry.item), ...otherList];
 }
 
+const PRESET_CACHE_MS = 60_000;
+const presetCache = new Map<string, { until: number; value: { presets: H3PresetInfo[]; source: "live" | "fallback" } }>();
+
+async function presetCacheKey(baseUrl: string, cardCode: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(cardCode));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${baseUrl}:${hex}`;
+}
+
 export async function fetchH3Presets(
   baseUrl: string,
   cardCode: string,
+  bypassCache = false,
+  strict = false,
 ): Promise<{ presets: H3PresetInfo[]; source: "live" | "fallback" }> {
-  const response = await fetch(apiUrl(baseUrl, "/presets"), {
+  const normalizedBase = normalizeH3BaseUrl(baseUrl);
+  const key = await presetCacheKey(normalizedBase, cardCode);
+  if (!bypassCache) {
+    const hit = presetCache.get(key);
+    if (hit && hit.until > Date.now()) return hit.value;
+  }
+  const response = await fetch(apiUrl(normalizedBase, "/presets"), {
     headers: authHeaders(cardCode),
     redirect: "manual",
     signal: AbortSignal.timeout(20_000),
   });
   const data = await readJsonOrThrow<{ presets?: Array<Record<string, unknown>> }>(response);
-  const rawList = Array.isArray(data.presets) ? data.presets : [];
-  if (rawList.length === 0) {
-    return { presets: H3_DEFAULT_PRESETS, source: "fallback" };
+  if (strict && (!data || typeof data !== "object" || !Array.isArray(data.presets))) {
+    throw new H3ApiError(400, "invalid_base_url", "该地址未返回有效的 H3 预设列表，请核对接口地址");
   }
-  return { presets: normalizeH3Presets(rawList), source: "live" };
+  const rawList = Array.isArray(data.presets) ? data.presets : [];
+  const result: { presets: H3PresetInfo[]; source: "live" | "fallback" } = rawList.length === 0
+    ? { presets: H3_DEFAULT_PRESETS, source: "fallback" }
+    : { presets: normalizeH3Presets(rawList), source: "live" };
+  for (const [k, entry] of presetCache) {
+    if (entry.until <= Date.now()) presetCache.delete(k);
+  }
+  if (presetCache.size >= 8) {
+    const oldest = presetCache.keys().next().value;
+    if (oldest) presetCache.delete(oldest);
+  }
+  presetCache.set(key, { until: Date.now() + PRESET_CACHE_MS, value: result });
+  return result;
 }
 
 export async function uploadH3Asset(

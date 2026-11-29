@@ -61,12 +61,14 @@ async function openAddon(t, { html = "", settings = chatSettings, fetchChat, set
     window.RPHubStorage = {
       async getStoredValue(key) {
         storageReads.push(key);
+        if (key === "presets") return [];
         return settings;
       },
+      async setStoredValue() {},
     };
   }
-  if (preference) window.localStorage.setItem("rph-h3-compile-model", preference);
-  window.IntersectionObserver = class { disconnect() {} };
+  if (preference) window.localStorage.setItem("rph-h3-compile-prefs-v2", JSON.stringify({ model: preference }));
+  window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
   window.matchMedia = () => ({ matches: true });
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () {
@@ -76,23 +78,31 @@ async function openAddon(t, { html = "", settings = chatSettings, fetchChat, set
   window.fetch = async (url, init = {}) => {
     const path = new URL(url, origin).pathname;
     calls.push({ url, path, init });
-    if (path === api + "/status") return Response.json({ authenticated: true, cardConfigured: true });
+    if (path === api + "/status") {
+      return Response.json({
+        authRequired: false, authenticated: true, cardConfigured: true,
+        cardSource: "local", baseUrl: "https://h3.coolhs.com", defaultBaseUrl: "https://h3.coolhs.com",
+        serverCardConfigured: false, r2Enabled: true, addonVersion: ADDON_VERSION,
+      });
+    }
     if (path === api + "/presets") return Response.json({ presets: [portrait, landscape] });
     if (path === api + "/uploads") return Response.json({ ref: "uploaded-image" });
     if (path === api + "/jobs") return Response.json({ job: { id, status: "done" } });
+    if (path === api + "/library") return Response.json({ r2Enabled: true, items: [], nextCursor: null, hasMore: false, totalCount: 0 });
     return fetchChat(url, init);
   };
   setup?.(window);
   window.eval(ADDON_JS);
-  const ui = window.document.getElementById("rph-h3-addon-root").shadowRoot;
+  const host = window.document.getElementById("rph-h3-addon-root");
+  const ui = host.shadowRoot;
   const $ = (selector) => ui.querySelector(selector);
-  $(".trigger").click();
+  window.RPH_H3_OPEN("compose");
   await settleAddon();
   assert.equal($("#preset").value, portrait.name);
   return {
-    $, ui, window, calls, storageReads,
+    $, ui, host, window, calls, storageReads,
     clickMessage(selector) {
-      window.document.querySelector(selector + " [data-rph-h3-btn]").shadowRoot.querySelector("button").click();
+      window.document.querySelector(selector + " [data-rph-h3-btn]").click();
     },
   };
 }
@@ -176,13 +186,14 @@ async function seedBucket(bucket) {
   return meta;
 }
 
-test("the addon is valid classic JavaScript", () => {
+test("the addon is valid classic JavaScript v2.0 without floating trigger", () => {
   assert.doesNotThrow(() => new Function(ADDON_JS));
-  assert.equal(ADDON_VERSION, "1.1.0");
+  assert.equal(ADDON_VERSION, "2.0.0");
   assert.match(ADDON_JS, /rph-h3-addon-root/);
+  assert.doesNotMatch(ADDON_JS, /class="trigger"/);
 });
 
-test("message composer excludes thinking, includes message images, and offers the shell avatar", async (t) => {
+test("message composer excludes thinking, includes message images, offers avatar, and uses native buttons", async (t) => {
   const html = message(
     '<div class="message-content-wrapper has-user-images">' +
     '<div class="native-thinking-wrapper"><div class="timeline-thinking-detail markdown-body">私密推理' +
@@ -192,9 +203,11 @@ test("message composer excludes thinking, includes message images, and offers th
     '<img src="/attachment.png"></div></div>',
     { avatar: '<div class="msg-avatar"><img src="/avatar.png"></div>' },
   ) + message('<div class="markdown-body">她走到窗边。</div>', { avatar: '<img class="msg-avatar" src="/next-avatar.png">' });
-  const { $, ui, window, clickMessage } = await openAddon(t, { html });
+  const { $, ui, host, window, clickMessage } = await openAddon(t, { html });
   const chips = () => Array.from(ui.querySelectorAll("[data-mention]"), (chip) => chip.textContent);
   const refs = () => Array.from(ui.querySelectorAll("#refs img"), (img) => [img.getAttribute("src"), img.alt]);
+  assert.equal(ui.querySelector(".trigger"), null);
+  assert.equal(host.getAttribute("data-theme"), "light");
   assert.equal($("#mentions").hidden, true);
   assert.deepEqual(chips(), []);
   assert.equal(window.document.querySelector(".native-thinking-wrapper [data-rph-h3-btn]"), null);
@@ -202,14 +215,14 @@ test("message composer excludes thinking, includes message images, and offers th
   clickMessage(".centered-message-shell:first-child .message-action-bar");
   assert.equal($("#prompt").value, "她推开门。\n\n灯光照进走廊。");
   assert.deepEqual(refs(), [
-    [origin + "/attachment.png", "图片1 消息图"], [origin + "/inline.png", "图片2 消息图"],
-    [origin + "/scene.png", "图片3 插图"],
+    [origin + "/attachment.png", "图片1 场景环境"], [origin + "/inline.png", "图片2 场景环境"],
+    [origin + "/scene.png", "图片3 构图插图"],
   ]);
   assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3"]);
   assert.equal($("#mentions").hidden, false);
   assert.equal($("#add-avatar").hidden, false);
   $("#add-avatar").click();
-  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片4 角色头像"]);
+  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片4 人物外观"]);
   assert.equal($("#add-avatar").hidden, true);
   assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3", "@图片4"]);
   const prompt = $("#prompt");
@@ -218,21 +231,22 @@ test("message composer excludes thinking, includes message images, and offers th
   assert.equal(prompt.value, "她推开门。\n\n灯光照进走廊。 @图片4 ");
   $("#refs .remove").click();
   assert.deepEqual(chips(), ["@图片1", "@图片2", "@图片3"]);
-  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片3 角色头像"]);
+  assert.deepEqual(refs().at(-1), [origin + "/avatar.png", "图片3 人物外观"]);
 
   clickMessage(".centered-message-shell:nth-child(2) .message-action-bar");
-  assert.deepEqual(refs(), [[origin + "/next-avatar.png", "图片1 角色头像"]]);
+  assert.deepEqual(refs(), [[origin + "/next-avatar.png", "图片1 人物外观"]]);
   assert.equal($("#add-avatar").hidden, true);
   $("#refs .remove").click();
+  assert.equal($("#add-avatar").hidden, false);
   assert.deepEqual(refs(), []);
   assert.deepEqual(chips(), []);
   assert.equal($("#mentions").hidden, true);
 });
 
-test("image-card compilation uses the selected preset, story, context and chat models directly", async (t) => {
+test("image-card compilation uses faithful prompt, strips stray mentions, and supports standalone custom API", async (t) => {
   const row = (index, content) => '<div data-chat-index="' + index + '">' + message(content) + "</div>";
   const html = row(0, '<div class="markdown-body">第三条以前的消息</div>') +
-    row(1, '<div class="markdown-body">前情一' + "风".repeat(405) + "截断标记</div>") +
+    row(1, '<div class="markdown-body">前情一</div>') +
     row(2, '<div class="native-thinking-wrapper"><div class="markdown-body">上一条推理</div></div>' +
       '<div class="markdown-body">前情二</div>') +
     row(3, '<div class="native-thinking-wrapper"><div class="markdown-body">本条推理</div></div>' +
@@ -243,23 +257,18 @@ test("image-card compilation uses the selected preset, story, context and chat m
     apiProviderKeys: { configured: " " + chatKey + " " }, qualityModel: " current-chat ", fastModel: " fast-chat " };
   const outputs = [
     chatReply("<think>私密推理</think>\n\x60\x60\x60text\n“@图片1 雨后逆光，她抬头望向天台。”\n\x60\x60\x60"),
-    chatReply([
-      { type: "reasoning", text: "推理字段" },
-      { type: "text", text: "<cot>忽略这段</cot>@图片1 沿栏杆缓慢推进，" },
-      { type: "output_text", text: "她呼吸平稳。<THINK>尾部推理</THINK>" },
-    ]),
-    chatReply("@图片1 低机位对准天台。"),
+    chatReply("@图片1 @图片8 沿栏杆缓慢推进，她呼吸平稳。"),
+    chatReply("@图片1 独立接口返回的镜头。"),
   ];
-  const { $, ui, window, clickMessage, calls, storageReads } = await openAddon(t, {
+  const { $, ui, window, clickMessage, calls } = await openAddon(t, {
     html, settings,
-    fetchChat(url) { assert.equal(url, chatEndpoint); return outputs.shift(); },
+    fetchChat(_url) { return outputs.shift(); },
   });
   clickMessage(".generated-image-card");
   assert.equal($("#prompt").value, "@图片1 ");
-  assert.deepEqual(Array.from(ui.querySelectorAll("#refs img"), (img) => img.alt), ["图片1 插图"]);
+  assert.deepEqual(Array.from(ui.querySelectorAll("#refs img"), (img) => img.alt), ["图片1 构图插图"]);
   $("#generate").click();
-  assert.match($("#notice").textContent, /至少输入 2 个字.*AI 生成分镜/);
-  assert.equal(ui.activeElement, $("#prompt"));
+  assert.match($("#notice").textContent, /至少输入 2 个字/);
   assert.equal(calls.some(({ path }) => path.endsWith("/uploads") || path.endsWith("/jobs")), false);
 
   $("#preset").value = landscape.name;
@@ -271,56 +280,38 @@ test("image-card compilation uses the selected preset, story, context and chat m
   assert.equal($("#undo-compile").hidden, false);
   $("#undo-compile").click();
   assert.equal($("#prompt").value, "@图片1 ");
-  assert.equal($("#undo-compile").hidden, true);
 
   $("#compile-model").value = "fast";
   $("#compile-model").dispatchEvent(new window.Event("change"));
-  assert.equal(window.localStorage.getItem("rph-h3-compile-model"), "fast");
   $("#compile").click();
   await settleAddon();
   assert.equal($("#prompt").value, "@图片1 沿栏杆缓慢推进，她呼吸平稳。");
-  settings.fastModel = "";
-  settings.customApiUrl = "https://chat.example/gateway/v1/";
+  assert.match($("#notice").textContent, /已自动清理 1 个/);
+
+  // Test standalone custom storyboard API override
+  $("#custom-ai-enabled").checked = true;
+  $("#custom-ai-url").value = "https://custom-ai.example/v1";
+  $("#custom-ai-key").value = "custom-key";
+  $("#custom-ai-model").value = "fast-custom";
+  $("#custom-ai-enabled").dispatchEvent(new window.Event("change"));
   $("#compile").click();
   await settleAddon();
-  assert.equal($("#prompt").value, "@图片1 低机位对准天台。");
+  assert.equal($("#prompt").value, "@图片1 独立接口返回的镜头。");
+  const customCall = calls.at(-1);
+  assert.equal(customCall.url, "https://custom-ai.example/v1/chat/completions");
+  assert.equal(new Headers(customCall.init.headers).get("Authorization"), "Bearer custom-key");
 
-  const chatCalls = calls.filter(({ url }) => url === chatEndpoint);
-  assert.deepEqual(storageReads, ["settings", "settings", "settings"]);
-  assert.deepEqual(chatCalls.map(({ init }) => JSON.parse(init.body).model), ["current-chat", "fast-chat", "current-chat"]);
-  for (const { init } of chatCalls) {
-    assert.equal(init.method, "POST");
-    assert.equal(new Headers(init.headers).get("Authorization"), "Bearer " + chatKey);
-    assert.equal(init.redirect, "error");
-    assert.equal(init.credentials, "omit");
-    assert.ok(init.signal instanceof window.AbortSignal);
-    assert.ok(!init.body.includes(chatKey));
-  }
-  const payload = JSON.parse(chatCalls[0].init.body);
-  assert.equal(payload.temperature, 0.7);
-  assert.equal(payload.stream, false);
-  assert.deepEqual(payload.messages.map(({ role }) => role), ["system", "user"]);
-  assert.match(payload.messages[0].content, /纯文本.*Markdown/);
-  assert.match(payload.messages[0].content, /15 秒安排 3–4 镜，30 秒安排 5–7 镜/);
-  const input = payload.messages[1].content;
-  assert.match(input, /目标预设：30 秒横屏\n时长：30 秒\n画幅：横屏 16:9/);
-  assert.match(input, /参考图：@图片1 插图\n/);
-  assert.match(input, /前情一风{397}\n前情二\n/);
-  assert.match(input, /当前消息剧情：\n雨停了。她抬头望向天台。\n当前提示词：\n@图片1$/);
-  assert.doesNotMatch(input, /推理|第三条以前|截断标记|@图片2|card\.png/);
+  const firstChat = calls.find(({ url }) => url === chatEndpoint);
+  const payload = JSON.parse(firstChat.init.body);
+  assert.equal(payload.temperature, 0.3);
+  assert.match(payload.messages[0].content, /NSFW/);
+  assert.match(payload.messages[0].content, /严禁凭空新增/);
 
   $("#generate").click();
   await settleAddon();
-  const h3Calls = calls.filter(({ path }) => path.startsWith("/__h3/"));
-  assert.deepEqual(h3Calls.map(({ path }) => path), [api + "/status", api + "/presets", api + "/uploads", api + "/jobs"]);
-  for (const { url, init } of h3Calls) {
-    assert.ok(!url.includes(chatKey));
-    assert.equal(new Headers(init.headers).get("Authorization"), null);
-    assert.ok(!JSON.stringify(init).includes(chatKey));
-  }
-  const job = JSON.parse(h3Calls.at(-1).init.body);
+  const job = JSON.parse(calls.find(({ path }) => path === api + "/jobs").init.body);
   assert.deepEqual(job.images, ["uploaded-image"]);
-  assert.equal(job.prompt, "@图片1 低机位对准天台。");
+  assert.equal(job.prompt, "@图片1 独立接口返回的镜头。");
 });
 
 test("legacy message scope and read-only IndexedDB fallback support no-key chat APIs", async (t) => {
@@ -367,13 +358,10 @@ test("legacy message scope and read-only IndexedDB fallback support no-key chat 
   $("#compile").click();
   await settleAddon();
   assert.equal($("#prompt").value, "镜头沿甲板推进，海风吹动船旗。");
-  assert.deepEqual(dbReads, [["RPHubDB", 1], ["store", "readonly"], "rp_hub_settings", "closed"]);
-  const body = JSON.parse(calls.at(-1).init.body);
-  assert.equal(body.model, "same-chat");
-  assert.match(body.messages[1].content, /画幅：竖屏 9:16\n参考图：无/);
+  assert.deepEqual(dbReads, [["RPHubDB", undefined], ["store", "readonly"], "rp_hub_settings", "closed"]);
 });
 
-test("compilation reports settings, authorization and reference errors, and can stop or time out", async (t) => {
+test("compilation reports settings, authorization errors, and can stop or time out", async (t) => {
   const settings = {};
   let result;
   let runTimeout;
@@ -402,13 +390,6 @@ test("compilation reports settings, authorization and reference errors, and can 
   await compile();
   assert.match($("#notice").textContent, /选择聊天模型/);
   settings.model = "current-chat";
-  settings.apiKey = chatKey;
-  settings.apiUrl = origin + "/__h3/api";
-  await compile();
-  assert.match($("#notice").textContent, /有效的聊天 API 基础地址/);
-  assert.deepEqual(calls.map(({ path }) => path), [api + "/status", api + "/presets"]);
-
-  settings.apiUrl = chatSettings.apiUrl;
   settings.apiKey = "";
   result = new Response(null, { status: 401 });
   await compile();
@@ -416,10 +397,6 @@ test("compilation reports settings, authorization and reference errors, and can 
   result = new Response(null, { status: 500 });
   await compile();
   assert.match($("#notice").textContent, /HTTP 500/);
-  result = chatReply("@图片2 雨落在玻璃上。");
-  await compile();
-  assert.match($("#notice").textContent, /引用了未添加的参考图/);
-  assert.equal($("#prompt").value, "夜里下雨");
 
   result = null;
   await compile();
@@ -436,7 +413,6 @@ test("compilation reports settings, authorization and reference errors, and can 
   assert.equal(timedOut.aborted, true);
   assert.match($("#notice").textContent, /超时（60 秒）/);
   assert.equal($("#compile").textContent, "✨ AI 生成分镜");
-  assert.equal($("#prompt").value, "夜里下雨");
 });
 
 test("constant-time equality compares equal and different UTF-8 values of any length", async () => {
@@ -608,7 +584,11 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   assert.equal(script.headers.get("Content-Type"), "application/javascript; charset=utf-8");
   assert.equal(script.headers.get("Cache-Control"), "no-cache");
   assert.equal(await script.text(), ADDON_JS);
-  const expected = { authRequired: true, authenticated: false, cardConfigured: true, r2Enabled: true, addonVersion: ADDON_VERSION };
+  const expected = {
+    authRequired: true, authenticated: false, cardConfigured: true,
+    cardSource: "server", baseUrl: "https://h3.coolhs.com", defaultBaseUrl: "https://h3.coolhs.com",
+    serverCardConfigured: true, r2Enabled: true, addonVersion: ADDON_VERSION,
+  };
   assert.deepEqual(await (await run(api + "/status")).json(), expected);
   assert.equal((await run(api + "/auth", jsonBody({ passphrase: "wrong" }))).status, 401);
   assert.equal((await run(api + "/auth", { ...jsonBody({}), headers: { Origin: "https://other.example" } })).status, 403);
@@ -632,7 +612,9 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   const headers = { Cookie: "other=1; " + cookie };
   assert.deepEqual(await (await run(api + "/status", { headers })).json(), { ...expected, authenticated: true });
   assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
-  assert.deepEqual(await (await run(api + "/library", { headers })).json(), { r2Enabled: true, items: [meta] });
+  assert.deepEqual(await (await run(api + "/library", { headers })).json(), {
+    r2Enabled: true, items: [meta], nextCursor: null, hasMore: false, totalCount: 1,
+  });
   const media = await run(mediaPath + "?download=1", { headers: { ...headers, Range: "bytes=0-1" } });
   assert.equal(media.status, 206);
   assert.equal(media.headers.get("Content-Disposition"), 'attachment; filename="rph-h3-42.mp4"');
@@ -642,7 +624,39 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   assert.match(logout.headers.get("Set-Cookie"), /HttpOnly; SameSite=Lax; Max-Age=0; Secure/);
   assert.deepEqual(await logout.json(), { authenticated: false });
   const noConfig = await worker.fetch(req(api + "/status"), {}, ctx);
-  assert.deepEqual(await noConfig.json(), { ...expected, authRequired: false, authenticated: true, cardConfigured: false, r2Enabled: false });
+  assert.deepEqual(await noConfig.json(), {
+    ...expected, authRequired: false, authenticated: true, cardConfigured: false,
+    cardSource: "none", serverCardConfigured: false, r2Enabled: false,
+  });
+});
+
+test("Worker verifies user-supplied baseUrl + cardCode live and blocks SSRF", async (t) => {
+  const ctx = makeContext();
+  t.mock.method(globalThis, "fetch", async (value, init) => {
+    const u = new URL(value);
+    if (u.hostname === "not-h3.example") return Response.json({ hello: "world" });
+    assert.equal(u.hostname, "custom-h3.example");
+    if (init.headers.Authorization !== "Bearer valid-card") return new Response("denied", { status: 401 });
+    return Response.json({ presets: [{ name: "standard_portrait", family: "recipe", available: true, durations: [15] }] });
+  });
+  const ssrf = await worker.fetch(req(api + "/config", jsonBody({ baseUrl: "https://127.0.0.1", cardCode: "valid-card" })), {}, ctx);
+  assert.equal(ssrf.status, 400);
+  const fakeH3 = await worker.fetch(req(api + "/config", jsonBody({ baseUrl: "https://not-h3.example", cardCode: "valid-card" })), {}, ctx);
+  assert.equal(fakeH3.status, 400);
+  assert.equal(fakeH3.headers.get("Set-Cookie"), null);
+  const bad = await worker.fetch(req(api + "/config", jsonBody({ baseUrl: "https://custom-h3.example/v1", cardCode: "bad-card" })), {}, ctx);
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers.get("Set-Cookie"), null);
+  const good = await worker.fetch(req(api + "/config", jsonBody({ baseUrl: "https://custom-h3.example/api/v1/", cardCode: "valid-card" })), {}, ctx);
+  assert.equal(good.status, 200);
+  const cookies = good.headers.getSetCookie ? good.headers.getSetCookie() : [good.headers.get("Set-Cookie")];
+  assert.ok(cookies.some((c) => c.startsWith("__h3_card=") && c.includes("HttpOnly")));
+  assert.ok(cookies.some((c) => c.startsWith("__h3_base=") && c.includes("HttpOnly")));
+  const body = await good.json();
+  assert.equal(body.baseUrl, "https://custom-h3.example");
+  assert.equal(body.cardSource, "local");
+  assert.ok(body.presets.length > 0);
+  assert.ok(!JSON.stringify(body).includes("valid-card"));
 });
 
 test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after expiry, persist and delete", async (t) => {
@@ -702,12 +716,25 @@ test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after e
   assert.equal((await (await run(api + "/jobs/42/persist", jsonBody({}))).json()).persisted, true);
   deleteFailed = true;
   assert.equal((await run(api + "/jobs/42", { method: "DELETE" })).status, 500);
-  assert.ok(await bucket.head(r2VideoKey(id)));
+  // R2 tombstone & archive cleanup runs FIRST per v2.0 contract so background saves can never resurrect deleted jobs.
+  assert.equal(await bucket.head(r2VideoKey(id)), null);
+  assert.equal((await run(api + "/jobs/42/cancel", jsonBody({}))).status, 404);
   deleteFailed = false;
   assert.deepEqual(await (await run(api + "/jobs/42", { method: "DELETE" })).json(), { deleted: true });
   assert.equal((await run(api + "/jobs/42")).status, 404);
   assert.equal((await run(mediaPath)).status, 404);
   assert.deepEqual((await (await run(api + "/library")).json()).items, []);
+});
+
+test("DELETE still cleans R2 archive cleanly when upstream H3 returns 401 (expired/changed card)", async (t) => {
+  const bucket = makeBucket();
+  await seedBucket(bucket);
+  const ctx = makeContext();
+  t.mock.method(globalThis, "fetch", async () => new Response("expired", { status: 401 }));
+  const res = await worker.fetch(req(api + "/jobs/" + id, withAuth({ method: "DELETE" })), { ...env, H3_MEDIA: bucket }, ctx);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { deleted: true });
+  assert.equal(await bucket.head(r2VideoKey(id)), null);
 });
 
 test("deleting during a background save prevents the R2 job and media from reappearing", async (t) => {

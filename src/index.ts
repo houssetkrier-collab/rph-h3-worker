@@ -1,9 +1,13 @@
 import { ADDON_JS, ADDON_VERSION } from "./addon-script.ts";
 import {
+  BASE_COOKIE_NAME,
   buildAuthCookieHeader,
   buildClearAuthCookieHeader,
+  buildH3CookieHeader,
+  CARD_COOKIE_NAME,
   constantTimeEqual,
   isRequestAuthorized,
+  readDecodedCookieValue,
   signAuthSessionToken,
 } from "./auth.ts";
 import { collectBlob, readChunks } from "./body.ts";
@@ -19,24 +23,30 @@ import {
   H3_UPLOAD_MAX_BYTES,
   isMediaType,
   mediaContentType,
+  normalizeH3BaseUrl,
   uploadH3Asset,
+  validateUserH3BaseUrl,
 } from "./h3-client.ts";
 import { uploadMultipartToH3 } from "./multipart-upload.ts";
 import { proxyRpHubRequest } from "./proxy.ts";
 import {
+  cleanCharacterName,
   deleteJobFromR2,
   isJobDeletedFromR2,
   isJobPersistedInR2,
   listR2Library,
   persistH3JobToR2,
+  r2CtxKey,
   readJobMetaFromR2,
   serveR2Media,
 } from "./r2-store.ts";
 import type { Env, H3CreateJobPayload, H3UpstreamJob, StoredJobMeta } from "./types.ts";
 
-function json(value: unknown, status = 200, cookie?: string): Response {
+function json(value: unknown, status = 200, cookies?: string | string[]): Response {
   const headers = new Headers({ "Cache-Control": "no-store" });
-  if (cookie) headers.set("Set-Cookie", cookie);
+  for (const item of Array.isArray(cookies) ? cookies : cookies ? [cookies] : []) {
+    if (item) headers.append("Set-Cookie", item);
+  }
   return Response.json(value, { status, headers });
 }
 
@@ -44,12 +54,12 @@ function errorResponse(status: number, code: string, message: string): Response 
   return json({ error: { code, message } }, status);
 }
 
-function redact(value: string, env: Env): string {
-  for (const secret of [env.H3_CARD_CODE?.trim(), env.ACCESS_TOKEN?.trim()]) {
+function redact(value: string, env: Env, extraSecret?: string): string {
+  for (const secret of [env.H3_CARD_CODE?.trim(), env.ACCESS_TOKEN?.trim(), extraSecret?.trim()]) {
     if (secret) {
       const uri = encodeURIComponent(secret);
       const form = new URLSearchParams({ secret }).toString().slice(7);
-      const lowerHex = (value: string) => value.replace(/%[A-F0-9]{2}/g, (hex) => hex.toLowerCase());
+      const lowerHex = (text: string) => text.replace(/%[A-F0-9]{2}/g, (hex) => hex.toLowerCase());
       for (const encoded of new Set([secret, uri, form, lowerHex(uri), lowerHex(form)])) {
         value = value.replaceAll(encoded, "[已隐藏]");
       }
@@ -58,12 +68,14 @@ function redact(value: string, env: Env): string {
   return value;
 }
 
-function h3Json(value: unknown, env: Env): Response {
+function h3Json(value: unknown, env: Env, extraSecret?: string, status = 200, cookies?: string | string[]): Response {
+  const headers = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  for (const item of Array.isArray(cookies) ? cookies : cookies ? [cookies] : []) {
+    if (item) headers.append("Set-Cookie", item);
+  }
   return new Response(JSON.stringify(value, (_key, item) => (
-    typeof item === "string" ? redact(item, env) : item
-  )), {
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
-  });
+    typeof item === "string" ? redact(item, env, extraSecret) : item
+  )), { status, headers });
 }
 
 async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
@@ -202,12 +214,13 @@ function jobFromMeta(meta: StoredJobMeta): H3UpstreamJob {
   };
 }
 
-function jobDetails(job: H3UpstreamJob, persisted: boolean): object {
+function jobDetails(job: H3UpstreamJob, persisted: boolean, characterName = ""): object {
   const mediaUrl = `/__h3/media/${job.id}`;
   return {
     job,
     storage: persisted ? "r2" : "upstream",
     persisted,
+    characterName,
     videoUrl: job.has_video ? `${mediaUrl}?kind=video` : null,
     downloadUrl: job.has_video ? `${mediaUrl}?kind=video&download=1` : null,
     posterUrl: job.has_poster ? `${mediaUrl}?kind=poster` : null,
@@ -232,16 +245,21 @@ async function readJob(
   } catch (error) {
     if (bucket && (!cardCode || (error instanceof H3ApiError && error.status === 404))) {
       const meta = await readJobMetaFromR2(bucket, id);
-      if (meta && await isJobPersistedInR2(bucket, id)) return jobDetails(jobFromMeta(meta), true);
+      if (meta && await isJobPersistedInR2(bucket, id)) return jobDetails(jobFromMeta(meta), true, meta.characterName ?? "");
     }
     throw error;
   }
   let persisted = false;
+  let characterName = "";
   if (bucket && job.status === "done" && job.has_video) {
     persisted = await isJobPersistedInR2(bucket, id);
-    if (!persisted) ctx.waitUntil(persistH3JobToR2(env, baseUrl, cardCode, job).catch(() => undefined));
+    if (persisted) {
+      characterName = (await readJobMetaFromR2(bucket, id))?.characterName ?? "";
+    } else {
+      ctx.waitUntil(persistH3JobToR2(env, baseUrl, cardCode, job).catch(() => undefined));
+    }
   }
-  return jobDetails(job, persisted);
+  return jobDetails(job, persisted, characterName);
 }
 
 async function readMedia(
@@ -292,6 +310,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  let activeSecret = "";
   try {
     if (path !== "/__h3" && !path.startsWith("/__h3/")) {
       return await proxyRpHubRequest(request, env, ADDON_VERSION);
@@ -302,19 +321,37 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       });
     }
     const accessToken = env.ACCESS_TOKEN?.trim() ?? "";
-    const cardCode = env.H3_CARD_CODE?.trim() ?? "";
+    const envCard = env.H3_CARD_CODE?.trim() ?? "";
+    const cookieHeader = request.headers.get("Cookie");
+    const cookieCard = readDecodedCookieValue(cookieHeader, CARD_COOKIE_NAME);
+    const rawCookieBase = readDecodedCookieValue(cookieHeader, BASE_COOKIE_NAME);
+    let cookieBase = "";
+    if (rawCookieBase) {
+      try { cookieBase = validateUserH3BaseUrl(rawCookieBase); } catch { cookieBase = ""; }
+    }
+    const cardCode = cookieCard || envCard;
+    activeSecret = cardCode;
+    const cardSource = cookieCard ? "local" : envCard ? "server" : "none";
     const secure = url.protocol === "https:";
+    const defaultBaseUrl = normalizeH3BaseUrl(env.H3_BASE_URL ?? "");
+
     if (method !== "GET" && method !== "HEAD") {
       const origin = request.headers.get("Origin");
-      if ((origin && origin !== url.origin) || request.headers.get("Sec-Fetch-Site") === "cross-site") {
+      const fetchSite = request.headers.get("Sec-Fetch-Site")?.toLowerCase() ?? "";
+      if (fetchSite === "cross-site" || (origin !== null && origin !== url.origin && fetchSite !== "same-origin")) {
         return errorResponse(403, "invalid_origin", "请从当前站点操作");
       }
     }
     if (method === "GET" && path === "/__h3/api/status") {
+      const authed = await isRequestAuthorized(request, env);
       return json({
         authRequired: Boolean(accessToken),
-        authenticated: await isRequestAuthorized(request, env),
+        authenticated: authed,
         cardConfigured: Boolean(cardCode),
+        cardSource,
+        baseUrl: authed ? (cookieBase || defaultBaseUrl) : defaultBaseUrl,
+        defaultBaseUrl,
+        serverCardConfigured: Boolean(envCard),
         r2Enabled: Boolean(env.H3_MEDIA),
         addonVersion: ADDON_VERSION,
       });
@@ -333,20 +370,86 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     if (!await isRequestAuthorized(request, env)) return errorResponse(401, "unauthorized", "请先输入访问口令");
 
-    const baseUrl = env.H3_BASE_URL ?? "";
+    if ((path === "/__h3/api/config" || path === "/__h3/api/card") && (method === "POST" || method === "DELETE")) {
+      const body = method === "DELETE" ? { clear: true } : await readJsonObject(request);
+      const clearAll = method === "DELETE" || body.clear === true ||
+        (body.cardCode === "" && (body.baseUrl === undefined || body.baseUrl === ""));
+      if (clearAll) {
+        return json({
+          ok: true,
+          cardConfigured: Boolean(envCard),
+          cardSource: envCard ? "server" : "none",
+          baseUrl: defaultBaseUrl,
+          defaultBaseUrl,
+          serverCardConfigured: Boolean(envCard),
+        }, 200, [
+          buildH3CookieHeader(CARD_COOKIE_NAME, "", secure),
+          buildH3CookieHeader(BASE_COOKIE_NAME, "", secure),
+        ]);
+      }
+      if (body.cardCode !== undefined && typeof body.cardCode !== "string") {
+        return errorResponse(400, "invalid_card", "卡密格式无效");
+      }
+      if (body.baseUrl !== undefined && typeof body.baseUrl !== "string") {
+        return errorResponse(400, "invalid_base_url", "接口地址格式无效");
+      }
+      const nextCard = typeof body.cardCode === "string" ? body.cardCode.trim() : "";
+      if (nextCard && (nextCard.length > 512 || /[\r\n\0]/.test(nextCard))) {
+        return errorResponse(400, "invalid_card", "卡密格式无效");
+      }
+      const effectiveCard = nextCard || cardCode;
+      if (!effectiveCard) return errorResponse(400, "invalid_card", "请填写 H3 卡密");
+      activeSecret = effectiveCard;
+      const validatedBase = typeof body.baseUrl === "string" ? validateUserH3BaseUrl(body.baseUrl) : cookieBase;
+      const effectiveBase = validatedBase || defaultBaseUrl;
+      let verified;
+      try {
+        verified = await fetchH3Presets(effectiveBase, effectiveCard, true, true);
+      } catch (error) {
+        if (error instanceof H3ApiError && error.code === "h3_auth_failed") {
+          return errorResponse(400, "invalid_card", "H3 卡密无效或已过期，请核对后重试");
+        }
+        throw error;
+      }
+      const cookies: string[] = [];
+      if (nextCard) cookies.push(buildH3CookieHeader(CARD_COOKIE_NAME, nextCard, secure));
+      cookies.push(buildH3CookieHeader(BASE_COOKIE_NAME, validatedBase && validatedBase !== defaultBaseUrl ? validatedBase : "", secure));
+      return h3Json({
+        ok: true,
+        cardConfigured: true,
+        cardSource: (nextCard || cookieCard) ? "local" : "server",
+        baseUrl: effectiveBase,
+        defaultBaseUrl,
+        serverCardConfigured: Boolean(envCard),
+        presets: verified.presets,
+        source: verified.source,
+      }, env, effectiveCard, 200, cookies);
+    }
+
+    const baseUrl = cookieBase || defaultBaseUrl;
     const requireCard = () => {
       if (!cardCode) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
       return cardCode;
     };
     const bucket = env.H3_MEDIA;
     if (method === "GET" && path === "/__h3/api/library") {
-      return h3Json({ r2Enabled: Boolean(bucket), items: bucket ? await listR2Library(bucket) : [] }, env);
+      if (!bucket) return h3Json({ r2Enabled: false, items: [], nextCursor: null, hasMore: false, totalCount: 0 }, env, activeSecret);
+      const rawLimit = Number(url.searchParams.get("limit") || 20);
+      const rawCursor = Number(url.searchParams.get("cursor") || 0);
+      const character = url.searchParams.get("character") || "";
+      const page = await listR2Library(bucket, {
+        limit: Number.isSafeInteger(rawLimit) && rawLimit > 0 ? rawLimit : 20,
+        cursor: Number.isSafeInteger(rawCursor) && rawCursor > 0 ? rawCursor : null,
+        character,
+      });
+      return h3Json({ r2Enabled: true, ...page }, env, activeSecret);
     }
     if (method === "GET" && path === "/__h3/api/presets") {
-      return h3Json(await fetchH3Presets(baseUrl, requireCard()), env);
+      const fresh = url.searchParams.get("fresh") === "1";
+      return h3Json(await fetchH3Presets(baseUrl, requireCard(), fresh), env, activeSecret);
     }
     if (method === "POST" && path === "/__h3/api/uploads") {
-      return h3Json(await upload(request, baseUrl, requireCard()), env);
+      return h3Json(await upload(request, baseUrl, requireCard()), env, activeSecret);
     }
     if (method === "POST" && path === "/__h3/api/jobs") {
       const body = await readJsonObject(request);
@@ -354,7 +457,14 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       if (key !== undefined && (typeof key !== "string" || (key && !/^[\x21-\x7E]{1,255}$/.test(key)))) {
         throw new H3ApiError(400, "invalid_idempotency_key", "任务防重复标识无效");
       }
-      return h3Json(await createH3Job(baseUrl, requireCard(), buildJobPayload(body), key || crypto.randomUUID()), env);
+      const characterName = cleanCharacterName(body.characterName);
+      const created = await createH3Job(baseUrl, requireCard(), buildJobPayload(body), key || crypto.randomUUID());
+      if (bucket && characterName) {
+        ctx.waitUntil(bucket.put(r2CtxKey(created.job.id), JSON.stringify({ characterName }), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+        }).catch(() => undefined));
+      }
+      return h3Json({ ...created, characterName }, env, activeSecret);
     }
 
     const jobPath = /^\/__h3\/api\/jobs\/([1-9]\d*)(?:\/(cancel|persist))?$/.exec(path);
@@ -362,29 +472,39 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       const id = Number(jobPath[1]);
       const action = jobPath[2];
       if (method === "GET" && !action) {
-        return h3Json(await readJob(env, ctx, baseUrl, cardCode, id), env);
+        return h3Json(await readJob(env, ctx, baseUrl, cardCode, id), env, activeSecret);
       }
       if (method === "POST" && action === "cancel") {
-        return h3Json({ job: await cancelH3Job(baseUrl, requireCard(), id) }, env);
+        if (bucket && await isJobDeletedFromR2(bucket, id)) return errorResponse(404, "job_deleted", "任务已删除");
+        return h3Json({ job: await cancelH3Job(baseUrl, requireCard(), id) }, env, activeSecret);
       }
       if (method === "POST" && action === "persist") {
         if (!bucket) return errorResponse(400, "r2_disabled", "未绑定 R2 存储桶");
         if (await isJobDeletedFromR2(bucket, id)) return errorResponse(404, "job_deleted", "任务已删除");
         if (await isJobPersistedInR2(bucket, id)) {
           const meta = await readJobMetaFromR2(bucket, id);
-          if (meta) return h3Json(jobDetails(jobFromMeta(meta), true), env);
+          if (meta) return h3Json(jobDetails(jobFromMeta(meta), true, meta.characterName ?? ""), env, activeSecret);
         }
         const job = await getH3Job(baseUrl, requireCard(), id);
         if (job.status !== "done" || !job.has_video) {
           return errorResponse(400, "job_not_ready", "任务尚未生成可保存的成片");
         }
-        const meta = await persistH3JobToR2(env, baseUrl, cardCode, job);
-        return h3Json(jobDetails({ ...job, has_poster: meta?.hasPoster ?? false }, true), env);
+        const body = await readJsonObject(request).catch(() => ({} as Record<string, unknown>));
+        const charName = cleanCharacterName(body.characterName);
+        const meta = await persistH3JobToR2(env, baseUrl, cardCode, job, charName);
+        return h3Json(jobDetails({ ...job, has_poster: meta?.hasPoster ?? false }, true, meta?.characterName ?? charName), env, activeSecret);
       }
       if (method === "DELETE" && !action) {
-        if (cardCode) await deleteH3Job(baseUrl, cardCode, id);
-        else if (!bucket) requireCard();
         if (bucket) await deleteJobFromR2(bucket, id);
+        if (cardCode) {
+          try {
+            await deleteH3Job(baseUrl, cardCode, id);
+          } catch (error) {
+            if (!(bucket && error instanceof H3ApiError && error.code === "h3_auth_failed")) throw error;
+          }
+        } else if (!bucket) {
+          requireCard();
+        }
         return json({ deleted: true });
       }
     }
@@ -398,7 +518,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     return errorResponse(404, "not_found", "接口不存在");
   } catch (error) {
     if (error instanceof H3ApiError && error.status >= 400 && error.status <= 599) {
-      return errorResponse(error.status, redact(error.code, env), redact(error.message, env));
+      return errorResponse(error.status, redact(error.code, env, activeSecret), redact(error.message, env, activeSecret));
     }
     return errorResponse(502, "request_failed", "请求失败，请稍后重试");
   }

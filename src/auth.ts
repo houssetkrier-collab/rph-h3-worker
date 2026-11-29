@@ -1,6 +1,8 @@
 import type { Env } from "./types.ts";
 
 export const AUTH_COOKIE_NAME = "__h3_auth";
+export const CARD_COOKIE_NAME = "__h3_card";
+export const BASE_COOKIE_NAME = "__h3_base";
 const COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
 const textEncoder = new TextEncoder();
 
@@ -89,6 +91,29 @@ export function readCookieValue(cookieHeader: string | null, name: string): stri
     }
   }
   return null;
+}
+
+export function readDecodedCookieValue(cookieHeader: string | null, name: string): string {
+  const raw = readCookieValue(cookieHeader, name);
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return "";
+  }
+}
+
+export function buildH3CookieHeader(name: string, value: string, isSecure: boolean): string {
+  const encoded = value ? encodeURIComponent(value) : "";
+  const attrs = [
+    `${name}=${encoded}`,
+    "Path=/__h3",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${encoded ? COOKIE_MAX_AGE_SEC : 0}`,
+  ];
+  if (isSecure) attrs.push("Secure");
+  return attrs.join("; ");
 }
 
 export function buildAuthCookieHeader(token: string, isSecure: boolean): string {
