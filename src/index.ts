@@ -388,6 +388,74 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     }
     if (!await isRequestAuthorized(request, env)) return errorResponse(401, "unauthorized", "请先输入访问口令");
 
+    if (method === "POST" && path === "/__h3/api/chat-proxy") {
+      if (!accessToken) {
+        return errorResponse(403, "proxy_auth_required", "使用服务端分镜转发需先配置站点访问口令");
+      }
+      const body = await readJsonObject(request, 4 * 1024 * 1024);
+      const rawEndpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
+      const rawKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+      if (!rawEndpoint) throw new H3ApiError(400, "invalid_endpoint", "请填写有效的 HTTPS 分镜接口地址");
+      if (rawKey && (rawKey.length > 512 || /[\r\n\0]/.test(rawKey))) {
+        throw new H3ApiError(400, "invalid_api_key", "分镜 API 密钥格式无效");
+      }
+      if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) {
+        throw new H3ApiError(400, "invalid_payload", "分镜请求体必须是 JSON 对象");
+      }
+      let targetUrl: URL;
+      try {
+        targetUrl = assertSafeExternalImageUrl(rawEndpoint);
+        if (targetUrl.hash) throw new Error();
+      } catch {
+        throw new H3ApiError(400, "invalid_endpoint", "分镜接口地址需为有效的公网 HTTPS 地址");
+      }
+      if (targetUrl.origin === url.origin) {
+        throw new H3ApiError(400, "invalid_endpoint", "不能将当前站点地址作为分镜转发目标");
+      }
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (rawKey) headers.set("Authorization", `Bearer ${rawKey}`);
+      const upstream = await fetch(targetUrl.href, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body.payload),
+        redirect: "manual",
+        signal: AbortSignal.timeout(150_000),
+      }).catch(() => {
+        throw new H3ApiError(502, "proxy_fetch_failed", "无法连接到目标分镜接口");
+      });
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        await upstream.body?.cancel().catch(() => undefined);
+        return errorResponse(502, "proxy_redirect_blocked", "分镜转发不支持跨站重定向，请填写最终接口地址");
+      }
+      const contentType = upstream.headers.get("Content-Type") || "application/json; charset=utf-8";
+      const isJson = /^[^;]+[+/]json\b/i.test(contentType);
+      if (!upstream.ok && upstream.body && (isJson || /^text\/(?!event-stream\b)/i.test(contentType))) {
+        const errBlob = await collectBlob(readChunks(upstream.body), 256 * 1024, () =>
+          new H3ApiError(502, "proxy_error_too_large", "上游错误响应过大")).catch(() => null);
+        const detail = errBlob ? await errBlob.text() : "";
+        let text = "";
+        if (isJson && detail) {
+          try {
+            text = JSON.stringify(JSON.parse(detail), (_k, v) => (
+              typeof v === "string" ? redact(v, env, rawKey || activeSecret) : v
+            ));
+          } catch {
+            text = redact(detail, env, rawKey || activeSecret);
+          }
+        } else {
+          text = redact(detail, env, rawKey || activeSecret);
+        }
+        return new Response(text, {
+          status: upstream.status,
+          headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
+        });
+      }
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
+      });
+    }
+
     const defaultBaseUrl = resolveDefaultBase();
     if ((path === "/__h3/api/config" || path === "/__h3/api/card") && (method === "POST" || method === "DELETE")) {
       const body = method === "DELETE" ? { clear: true } : await readJsonObject(request);
@@ -447,58 +515,6 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         presets: verified.presets,
         source: verified.source,
       }, env, effectiveCard, 200, cookies);
-    }
-
-    if (method === "POST" && path === "/__h3/api/chat-proxy") {
-      const body = await readJsonObject(request, 4 * 1024 * 1024);
-      const rawEndpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
-      const rawKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-      if (!rawEndpoint) throw new H3ApiError(400, "invalid_endpoint", "请填写有效的 HTTPS 分镜接口地址");
-      if (rawKey && (rawKey.length > 512 || /[\r\n\0]/.test(rawKey))) {
-        throw new H3ApiError(400, "invalid_api_key", "分镜 API 密钥格式无效");
-      }
-      if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) {
-        throw new H3ApiError(400, "invalid_payload", "分镜请求体必须是 JSON 对象");
-      }
-      let targetUrl: URL;
-      try {
-        targetUrl = assertSafeExternalImageUrl(rawEndpoint);
-        if (targetUrl.hash) throw new Error();
-      } catch {
-        throw new H3ApiError(400, "invalid_endpoint", "分镜接口地址需为有效的公网 HTTPS 地址");
-      }
-      if (targetUrl.origin === url.origin) {
-        throw new H3ApiError(400, "invalid_endpoint", "不能将当前站点地址作为分镜转发目标");
-      }
-      const headers = new Headers({ "Content-Type": "application/json" });
-      if (rawKey) headers.set("Authorization", `Bearer ${rawKey}`);
-      const upstream = await fetch(targetUrl.href, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body.payload),
-        redirect: "manual",
-        signal: AbortSignal.timeout(150_000),
-      }).catch(() => {
-        throw new H3ApiError(502, "proxy_fetch_failed", "无法连接到目标分镜接口");
-      });
-      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-        await upstream.body?.cancel().catch(() => undefined);
-        return errorResponse(502, "proxy_redirect_blocked", "分镜转发不支持跨站重定向，请填写最终接口地址");
-      }
-      const contentType = upstream.headers.get("Content-Type") || "application/json; charset=utf-8";
-      if (!upstream.ok && !/text\/event-stream/i.test(contentType) && upstream.body) {
-        const errBlob = await collectBlob(readChunks(upstream.body), 256 * 1024, () =>
-          new H3ApiError(502, "proxy_error_too_large", "上游错误响应过大")).catch(() => null);
-        const text = errBlob ? redact(await errBlob.text(), env, rawKey || activeSecret) : "";
-        return new Response(text, {
-          status: upstream.status,
-          headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
-        });
-      }
-      return new Response(upstream.body, {
-        status: upstream.status,
-        headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
-      });
     }
 
     const baseUrl = cookieBase || defaultBaseUrl;

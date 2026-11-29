@@ -3,7 +3,28 @@ import type { Env, H3UpstreamJob, LibraryPage, StoredJobMeta } from "./types.ts"
 
 export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
 export const MAX_POSTER_BYTES = 16 * 1024 * 1024;
+const MAX_META_BYTES = 65536;
 const MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MiB (>= R2 5 MiB min part size)
+const textEncoder = new TextEncoder();
+
+function serializeJobMeta(meta: StoredJobMeta): string {
+  const full = String(meta.prompt || "").slice(0, 16000);
+  meta.prompt = full;
+  let json = JSON.stringify(meta);
+  if (textEncoder.encode(json).byteLength <= MAX_META_BYTES) return json;
+  let lo = 0;
+  let hi = full.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    meta.prompt = full.slice(0, mid);
+    if (textEncoder.encode(JSON.stringify(meta)).byteLength <= MAX_META_BYTES) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo > 0 && full.charCodeAt(lo - 1) >= 0xD800 && full.charCodeAt(lo - 1) <= 0xDBFF) lo--;
+  meta.prompt = full.slice(0, lo);
+  json = JSON.stringify(meta);
+  return json;
+}
 
 export function r2VideoKey(h3JobId: number): string {
   return `h3/jobs/${h3JobId}/video.mp4`;
@@ -176,7 +197,7 @@ export async function isJobPersistedInR2(bucket: R2Bucket, h3JobId: number): Pro
 
 export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Promise<StoredJobMeta | null> {
   const obj = await bucket.get(r2MetaKey(h3JobId));
-  if (!obj || obj.customMetadata?.deleted === "1" || obj.size > 65536) {
+  if (!obj || obj.customMetadata?.deleted === "1" || obj.size > MAX_META_BYTES) {
     await obj?.body.cancel();
     return null;
   }
@@ -278,7 +299,8 @@ export async function persistH3JobToR2(
       persistedAt: new Date().toISOString(),
     };
 
-    const published = await bucket.put(metaKey, JSON.stringify(meta), {
+    const serializedMeta = serializeJobMeta(meta);
+    const published = await bucket.put(metaKey, serializedMeta, {
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       onlyIf: { etagDoesNotMatch: "*" },
     });

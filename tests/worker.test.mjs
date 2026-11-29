@@ -1191,4 +1191,62 @@ test("vanilla=1 skips addon injection and chat-proxy enforces auth, SSRF/redirec
   const errText = await errRes.text();
   assert.ok(!errText.includes(env.H3_CARD_CODE));
   assert.ok(errText.includes("[已隐藏]"));
+
+  // Review #1 (P0): passwordless deployment blocks chat-proxy with 403.
+  const openEnv = { ...env, ACCESS_TOKEN: "" };
+  const blockedOpen = await worker.fetch(
+    req(api + "/chat-proxy", jsonBody({ endpoint: "https://sse.example/v1/chat/completions", payload: { model: "m1" } })),
+    openEnv,
+    ctx,
+  );
+  assert.equal(blockedOpen.status, 403);
+
+  // Review #9 (P2): invalid H3_BASE_URL must not break chat-proxy.
+  const badH3BaseEnv = { ...env, H3_BASE_URL: "http://not-https" };
+  const okWithBadH3Base = await worker.fetch(
+    req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://sse.example/v1/chat/completions", apiKey: "user-k", payload: { model: "m1" } }))),
+    badH3BaseEnv,
+    ctx,
+  );
+  assert.equal(okWithBadH3Base.status, 200);
+});
+
+test("chat-proxy redacts JSON-escaped user apiKey and R2 meta serialization guarantees <=64KiB readable persistence", async (t) => {
+  const ctx = makeContext();
+  const bucket = makeBucket();
+  const quotedKey = 'sk-"quote"\\slash';
+  const escapedPrompt = ('\u0000"\\镜\n').repeat(3200); // 16,000 chars -> >65536 bytes if naively JSON-escaped!
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const u = String(url);
+    if (u.includes("echo-key.example")) {
+      return Response.json({ error: { message: "rejected " + quotedKey } }, { status: 400 });
+    }
+    if (u.includes("/jobs/88/video")) return new Response(bytes, { status: 200, headers: { "Content-Type": "video/mp4" } });
+    if (u.includes("/jobs/88")) {
+      return Response.json({ job: { id: 88, status: "done", preset: "standard_portrait", prompt: escapedPrompt, has_video: true, has_poster: false } });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  // Review #10 (P2): JSON-escaped apiKey must be redacted cleanly.
+  const errRes = await worker.fetch(
+    req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://echo-key.example/v1/chat/completions", apiKey: quotedKey, payload: { model: "m1" } }))),
+    env,
+    ctx,
+  );
+  assert.equal(errRes.status, 400);
+  const parsedErr = await errRes.json();
+  assert.equal(parsedErr.error.message, "rejected [已隐藏]");
+
+  // Review #2 (P1): 16,000-char prompt with heavy JSON escapes fits <= 65536 bytes and stays readable in R2 & library!
+  const r2Env = { ...env, H3_MEDIA: bucket };
+  const persisted = await worker.fetch(req(api + "/jobs/88/persist", withAuth(jsonBody({ characterName: "林晚" }))), r2Env, ctx);
+  assert.equal(persisted.status, 200);
+  const metaObj = await bucket.head("h3/jobs/88/meta.json");
+  assert.ok(metaObj && metaObj.size <= 65536, "meta.json must not exceed 65536 bytes");
+  const lib = await (await worker.fetch(req(api + "/library", withAuth()), r2Env, ctx)).json();
+  assert.equal(lib.totalCount, 1);
+  assert.equal(lib.items.length, 1);
+  assert.equal(lib.items[0].h3JobId, 88);
+  assert.ok(lib.items[0].prompt.length > 5000);
 });
