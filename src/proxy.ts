@@ -84,7 +84,8 @@ export async function proxyRpHubRequest(
   }
 
   const contentType = headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-  const inject = request.method === "GET" && upstreamResponse.status === 200 && isEntry && contentType === "text/html";
+  const inject = request.method === "GET" && upstreamResponse.status === 200 && isEntry &&
+    contentType === "text/html" && requestUrl.searchParams.get("vanilla") !== "1";
   if (inject) {
     headers.set("Cache-Control", "no-cache, must-revalidate");
     for (const name of ["Content-Length", "Content-Encoding", "ETag", "Last-Modified", "Accept-Ranges"]) {

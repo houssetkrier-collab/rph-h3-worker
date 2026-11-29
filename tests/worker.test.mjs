@@ -1137,3 +1137,58 @@ test("proxy forwards x-rp-sync-password only for GET /image/api/library on custo
   assert.equal(seen.at(-1).url, "https://my-rp.pages.dev/image/api/library");
   assert.equal(seen.at(-1).password, "secret-pass");
 });
+
+test("vanilla=1 skips addon injection and chat-proxy enforces auth, SSRF/redirect guards, and SSE streaming", async (t) => {
+  const ctx = makeContext();
+  const outbound = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const u = String(url);
+    outbound.push({ url: u, headers: new Headers(init.headers), body: init.body });
+    if (u.startsWith("https://sta1n156.github.io/")) {
+      return new Response('<html><head><meta name="viewport" content="width=device-width"></head><body>hi</body></html>', {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+    if (u.includes("redirect.example")) {
+      return new Response(null, { status: 302, headers: { Location: "https://other.example/v1" } });
+    }
+    if (u.includes("sse.example")) {
+      return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    return Response.json({ error: { message: "bad key " + env.H3_CARD_CODE } }, { status: 400 });
+  });
+
+  const vanilla = await worker.fetch(req("/?vanilla=1"), env, ctx);
+  assert.equal(vanilla.status, 200);
+  const vanillaHtml = await vanilla.text();
+  assert.ok(!vanillaHtml.includes("/__h3/addon.js"));
+
+  assert.equal((await worker.fetch(req(api + "/chat-proxy", jsonBody({ endpoint: "https://sse.example/v1", payload: {} })), env, ctx)).status, 401);
+  assert.equal((await worker.fetch(req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://127.0.0.1/v1", payload: {} }))), env, ctx)).status, 400);
+  assert.equal((await worker.fetch(req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: origin + "/v1", payload: {} }))), env, ctx)).status, 400);
+  assert.equal((await worker.fetch(req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://redirect.example/v1", payload: {} }))), env, ctx)).status, 502);
+
+  const sseRes = await worker.fetch(
+    req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://sse.example/v1/chat/completions", apiKey: "user-k", payload: { model: "m1", stream: true } }))),
+    env,
+    ctx,
+  );
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get("Content-Type"), /text\/event-stream/);
+  assert.match(await sseRes.text(), /"finish_reason":"stop"/);
+  assert.equal(outbound.at(-1).headers.get("Authorization"), "Bearer user-k");
+
+  const errRes = await worker.fetch(
+    req(api + "/chat-proxy", withAuth(jsonBody({ endpoint: "https://fail.example/v1/chat/completions", payload: { model: "m1" } }))),
+    env,
+    ctx,
+  );
+  assert.equal(errRes.status, 400);
+  const errText = await errRes.text();
+  assert.ok(!errText.includes(env.H3_CARD_CODE));
+  assert.ok(errText.includes("[已隐藏]"));
+});

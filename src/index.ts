@@ -80,11 +80,11 @@ function h3Json(value: unknown, env: Env, extraSecret?: string, status = 200, co
   )), { status, headers });
 }
 
-async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
+async function readJsonObject(request: Request, maxBytes = 256 * 1024): Promise<Record<string, unknown>> {
   let value: unknown;
   try {
     if (!request.body) throw new Error();
-    const body = await collectBlob(readChunks(request.body), 256 * 1024, () =>
+    const body = await collectBlob(readChunks(request.body), maxBytes, () =>
       new H3ApiError(413, "request_too_large", "JSON 请求超出大小限制"));
     value = JSON.parse(await body.text());
   } catch (error) {
@@ -447,6 +447,58 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         presets: verified.presets,
         source: verified.source,
       }, env, effectiveCard, 200, cookies);
+    }
+
+    if (method === "POST" && path === "/__h3/api/chat-proxy") {
+      const body = await readJsonObject(request, 4 * 1024 * 1024);
+      const rawEndpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
+      const rawKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+      if (!rawEndpoint) throw new H3ApiError(400, "invalid_endpoint", "请填写有效的 HTTPS 分镜接口地址");
+      if (rawKey && (rawKey.length > 512 || /[\r\n\0]/.test(rawKey))) {
+        throw new H3ApiError(400, "invalid_api_key", "分镜 API 密钥格式无效");
+      }
+      if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) {
+        throw new H3ApiError(400, "invalid_payload", "分镜请求体必须是 JSON 对象");
+      }
+      let targetUrl: URL;
+      try {
+        targetUrl = assertSafeExternalImageUrl(rawEndpoint);
+        if (targetUrl.hash) throw new Error();
+      } catch {
+        throw new H3ApiError(400, "invalid_endpoint", "分镜接口地址需为有效的公网 HTTPS 地址");
+      }
+      if (targetUrl.origin === url.origin) {
+        throw new H3ApiError(400, "invalid_endpoint", "不能将当前站点地址作为分镜转发目标");
+      }
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (rawKey) headers.set("Authorization", `Bearer ${rawKey}`);
+      const upstream = await fetch(targetUrl.href, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body.payload),
+        redirect: "manual",
+        signal: AbortSignal.timeout(150_000),
+      }).catch(() => {
+        throw new H3ApiError(502, "proxy_fetch_failed", "无法连接到目标分镜接口");
+      });
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        await upstream.body?.cancel().catch(() => undefined);
+        return errorResponse(502, "proxy_redirect_blocked", "分镜转发不支持跨站重定向，请填写最终接口地址");
+      }
+      const contentType = upstream.headers.get("Content-Type") || "application/json; charset=utf-8";
+      if (!upstream.ok && !/text\/event-stream/i.test(contentType) && upstream.body) {
+        const errBlob = await collectBlob(readChunks(upstream.body), 256 * 1024, () =>
+          new H3ApiError(502, "proxy_error_too_large", "上游错误响应过大")).catch(() => null);
+        const text = errBlob ? redact(await errBlob.text(), env, rawKey || activeSecret) : "";
+        return new Response(text, {
+          status: upstream.status,
+          headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
+        });
+      }
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers: { "Content-Type": contentType, "Cache-Control": "no-store" },
+      });
     }
 
     const baseUrl = cookieBase || defaultBaseUrl;
