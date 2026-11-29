@@ -71,6 +71,7 @@ export interface StoredJobMeta {
   seconds: number | null;
   hasPoster: boolean;
   videoKey: string;
+  videoBytes?: number | null;
   posterKey: string | null;
   createdAt: string;
   persistedAt: string;
@@ -79,6 +80,8 @@ export interface StoredJobMeta {
 export interface LibraryPage {
   items: StoredJobMeta[];
   totalCount: number;
+  totalVideoBytes: number;
+  characters: string[];
   hasMore: boolean;
   nextCursor: number | null;
 }

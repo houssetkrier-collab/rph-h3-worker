@@ -39,6 +39,7 @@ import {
   persistH3JobToR2,
   r2CtxKey,
   readJobMetaFromR2,
+  runPool,
   serveR2Media,
 } from "./r2-store.ts";
 import type { Env, H3CreateJobPayload, H3UpstreamJob, StoredJobMeta } from "./types.ts";
@@ -458,14 +459,16 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     };
     const bucket = env.H3_MEDIA;
     if (method === "GET" && path === "/__h3/api/library") {
-      if (!bucket) return h3Json({ r2Enabled: false, items: [], nextCursor: null, hasMore: false, totalCount: 0 }, env, activeSecret);
+      if (!bucket) return h3Json({ r2Enabled: false, items: [], nextCursor: null, hasMore: false, totalCount: 0, totalVideoBytes: 0, characters: [] }, env, activeSecret);
       const rawLimit = Number(url.searchParams.get("limit") || 20);
       const rawCursor = Number(url.searchParams.get("cursor") || 0);
       const character = url.searchParams.get("character") || "";
+      const q = url.searchParams.get("q") || "";
       const page = await listR2Library(bucket, {
         limit: Number.isSafeInteger(rawLimit) && rawLimit > 0 ? rawLimit : 20,
         cursor: Number.isSafeInteger(rawCursor) && rawCursor > 0 ? rawCursor : null,
         character,
+        q,
       });
       return h3Json({ r2Enabled: true, ...page }, env, activeSecret);
     }
@@ -490,6 +493,41 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         }).catch(() => undefined));
       }
       return h3Json({ ...created, characterName }, env, activeSecret);
+    }
+
+    if (method === "POST" && path === "/__h3/api/jobs/batch-delete") {
+      const body = await readJsonObject(request);
+      if (!Array.isArray(body.ids) || !body.ids.length || !body.ids.every((id) => Number.isSafeInteger(id) && Number(id) > 0)) {
+        return errorResponse(400, "invalid_ids", "请选择有效的任务");
+      }
+      if (body.ids.length > 12) return errorResponse(400, "invalid_ids", "每次最多删除 12 条任务");
+      const ids = [...new Set(body.ids as number[])];
+      const results = await runPool(ids, 4, async (id) => {
+        try {
+          if (bucket) await deleteJobFromR2(bucket, id);
+          if (runtimeCard) {
+            try {
+              await deleteH3Job(baseUrl, runtimeCard, id);
+            } catch (error) {
+              if (!(bucket && error instanceof H3ApiError && error.code === "h3_auth_failed")) throw error;
+            }
+          } else if (!bucket) {
+            requireCard();
+          }
+          return { id };
+        } catch (error) {
+          return { id, error: error instanceof H3ApiError ? error.message : "删除失败，请稍后重试" };
+        }
+      });
+      return h3Json(
+        {
+          ok: true,
+          deleted: results.filter((item) => !item.error).map((item) => item.id),
+          failed: results.filter((item) => item.error),
+        },
+        env,
+        activeSecret,
+      );
     }
 
     const jobPath = /^\/__h3\/api\/jobs\/([1-9]\d*)(?:\/(cancel|persist))?$/.exec(path);

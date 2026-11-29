@@ -613,7 +613,7 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   assert.deepEqual(await (await run(api + "/status", { headers })).json(), { ...expected, authenticated: true });
   assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
   assert.deepEqual(await (await run(api + "/library", { headers })).json(), {
-    r2Enabled: true, items: [meta], nextCursor: null, hasMore: false, totalCount: 1,
+    r2Enabled: true, items: [{ ...meta, videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, characters: [],
   });
   const media = await run(mediaPath + "?download=1", { headers: { ...headers, Range: "bytes=0-1" } });
   assert.equal(media.status, 206);
@@ -1003,4 +1003,72 @@ test("Security: custom baseUrl never leaks env.H3_CARD_CODE, redacts cookie card
   assert.equal(mediaRes.headers.get("Content-Range"), "bytes 0-9/10");
   assert.equal(lastHost, "private-h3.example");
   assert.equal(lastAuth, "Bearer my-local-cookie-card-123");
+});
+
+test("Worker supports library search/totalVideoBytes/characters, batch-delete cap, and upscale preset retention", async (t) => {
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const testEnv = { H3_BASE_URL: "https://h3.example", H3_CARD_CODE: "card-ok", ACCESS_TOKEN: env.ACCESS_TOKEN, H3_MEDIA: bucket };
+  const deletedUpstream = [];
+  t.mock.method(globalThis, "fetch", async (input, init = {}) => {
+    const u = new URL(typeof input === "string" ? input : input.url);
+    if (u.pathname.endsWith("/presets")) {
+      return Response.json({
+        presets: [
+          { name: "standard_portrait", family: "recipe", available: true, durations: [15] },
+          { name: "hd_upscale", family: "upscale", available: true },
+        ],
+      });
+    }
+    if (init.method === "DELETE" && u.pathname.includes("/jobs/")) {
+      deletedUpstream.push(Number(u.pathname.split("/").pop()));
+      return new Response(null, { status: 204 });
+    }
+    throw new Error("unexpected fetch: " + u.href);
+  });
+  await bucket.put("h3/jobs/10/video.mp4", new Uint8Array(100));
+  await bucket.put("h3/jobs/10/meta.json", JSON.stringify({
+    h3JobId: 10, preset: "standard_portrait", prompt: "雨夜推门回头", characterName: "林晚",
+    width: 720, height: 1280, seconds: 15, hasPoster: false, videoKey: "h3/jobs/10/video.mp4",
+    posterKey: null, createdAt: "2026-11-29T00:00:00Z", persistedAt: "2026-11-29T00:00:01Z",
+  }));
+  await bucket.put("h3/jobs/11/video.mp4", new Uint8Array(250));
+  await bucket.put("h3/jobs/11/meta.json", JSON.stringify({
+    h3JobId: 11, preset: "standard_portrait", prompt: "海边日落奔跑", characterName: "星野",
+    width: 720, height: 1280, seconds: 15, hasPoster: false, videoKey: "h3/jobs/11/video.mp4",
+    posterKey: null, createdAt: "2026-11-29T00:00:02Z", persistedAt: "2026-11-29T00:00:03Z",
+  }));
+
+  const presets = await (await worker.fetch(req(api + "/presets?fresh=1", withAuth()), testEnv, ctx)).json();
+  const up = presets.presets.find((p) => p.name === "hd_upscale");
+  assert.ok(up && up.family === "upscale" && up.inputKind === "video");
+
+  const full = await (await worker.fetch(req(api + "/library", withAuth()), testEnv, ctx)).json();
+  assert.equal(full.totalCount, 2);
+  assert.equal(full.totalVideoBytes, 350);
+  assert.deepEqual(full.characters, ["星野", "林晚"]);
+
+  const search = await (await worker.fetch(req(api + "/library?q=" + encodeURIComponent("推门"), withAuth()), testEnv, ctx)).json();
+  assert.deepEqual(search.items.map((i) => i.h3JobId), [10]);
+
+  const tooMany = await worker.fetch(
+    req(api + "/jobs/batch-delete", withAuth(jsonBody({ ids: Array.from({ length: 13 }, (_, i) => i + 1) }))),
+    testEnv,
+    ctx,
+  );
+  assert.equal(tooMany.status, 400);
+
+  const batch = await (await worker.fetch(
+    req(api + "/jobs/batch-delete", withAuth(jsonBody({ ids: [10, 11, 10] }))),
+    testEnv,
+    ctx,
+  )).json();
+  assert.equal(batch.ok, true);
+  assert.deepEqual(batch.deleted.sort((a, b) => a - b), [10, 11]);
+  assert.deepEqual(batch.failed, []);
+  assert.deepEqual(deletedUpstream.sort((a, b) => a - b), [10, 11]);
+
+  const after = await (await worker.fetch(req(api + "/library", withAuth()), testEnv, ctx)).json();
+  assert.equal(after.totalCount, 0);
+  assert.equal(after.totalVideoBytes, 0);
 });

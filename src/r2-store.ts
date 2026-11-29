@@ -201,7 +201,7 @@ async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: number): Promise<{ ch
   }
 }
 
-async function runPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function runPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   let next = 0;
   let error: unknown;
   const results = new Array<R>(items.length);
@@ -272,6 +272,7 @@ export async function persistH3JobToR2(
       seconds: job.seconds ?? null,
       hasPoster: hasSavedPoster,
       videoKey,
+      videoBytes: (await bucket.head(videoKey))?.size ?? null,
       posterKey: hasSavedPoster ? posterKey : null,
       createdAt: job.created_at || new Date().toISOString(),
       persistedAt: new Date().toISOString(),
@@ -300,13 +301,15 @@ export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: number): Promis
 
 export async function listR2Library(
   bucket: R2Bucket,
-  options: { limit?: number; cursor?: number | null; character?: string } = {},
+  options: { limit?: number; cursor?: number | null; character?: string; q?: string } = {},
 ): Promise<LibraryPage> {
   const limit = Math.min(30, Math.max(1, Number.isSafeInteger(options.limit) ? Number(options.limit) : 20));
   const afterCursor = Number.isSafeInteger(options.cursor) && Number(options.cursor) > 0 ? Number(options.cursor) : null;
   const characterFilter = cleanCharacterName(options.character || "");
+  const query = String(options.q || "").trim().toLowerCase();
   let cursor: string | undefined;
   const ids: number[] = [];
+  const videoSizes = new Map<number, number>();
 
   for (let page = 0; page < 10; page++) {
     const listed = await bucket.list({
@@ -315,46 +318,58 @@ export async function listR2Library(
       limit: 1000,
     });
     for (const item of listed.objects) {
-      const m = /^h3\/jobs\/([1-9]\d*)\/meta\.json$/.exec(item.key);
-      if (m && item.size > 0 && Number.isSafeInteger(Number(m[1]))) {
-        ids.push(Number(m[1]));
-      }
+      const m = /^h3\/jobs\/([1-9]\d*)\/(meta\.json|video\.mp4)$/.exec(item.key);
+      if (!m || !Number.isSafeInteger(Number(m[1]))) continue;
+      const id = Number(m[1]);
+      if (m[2] === "video.mp4") videoSizes.set(id, item.size);
+      else if (item.size > 0) ids.push(id);
     }
     if (!listed.truncated || !listed.cursor) break;
     cursor = listed.cursor;
   }
 
   ids.sort((a, b) => b - a);
+  const totalVideoBytes = ids.reduce((sum, id) => sum + (videoSizes.get(id) || 0), 0);
   const eligible = afterCursor ? ids.filter((id) => id < afterCursor) : ids;
 
-  if (!characterFilter) {
+  let items: StoredJobMeta[];
+  let lastScannedId: number | null = null;
+  if (!characterFilter && !query) {
     const pageIds = eligible.slice(0, limit);
     const loaded = await runPool(pageIds, 6, (id) => readJobMetaFromR2(bucket, id));
-    const items = loaded.filter((item): item is StoredJobMeta => item !== null);
-    const hasMore = eligible.length > limit;
-    return { items, totalCount: ids.length, hasMore, nextCursor: hasMore && pageIds.length ? pageIds[pageIds.length - 1] : null };
-  }
-
-  const items: StoredJobMeta[] = [];
-  let scanned = 0;
-  let lastScannedId: number | null = null;
-  const maxReads = 35;
-  for (let offset = 0; offset < eligible.length && items.length < limit && scanned < maxReads;) {
-    const batch = eligible.slice(offset, offset + Math.min(6, limit - items.length + 2, maxReads - scanned));
-    offset += batch.length;
-    scanned += batch.length;
-    const loaded = await runPool(batch, 6, (id) => readJobMetaFromR2(bucket, id));
-    for (let i = 0; i < batch.length; i++) {
-      lastScannedId = batch[i];
-      const meta = loaded[i];
-      if (meta && cleanCharacterName(meta.characterName || "") === characterFilter) {
+    items = loaded.filter((item): item is StoredJobMeta => item !== null);
+    lastScannedId = pageIds.length ? pageIds[pageIds.length - 1] : null;
+  } else {
+    items = [];
+    let scanned = 0;
+    const maxReads = 35;
+    for (let offset = 0; offset < eligible.length && items.length < limit && scanned < maxReads;) {
+      const batch = eligible.slice(offset, offset + Math.min(6, limit - items.length + 2, maxReads - scanned));
+      offset += batch.length;
+      scanned += batch.length;
+      const loaded = await runPool(batch, 6, (id) => readJobMetaFromR2(bucket, id));
+      for (let i = 0; i < batch.length; i++) {
+        lastScannedId = batch[i];
+        const meta = loaded[i];
+        if (!meta) continue;
+        if (characterFilter && cleanCharacterName(meta.characterName || "") !== characterFilter) continue;
+        if (query && ![meta.prompt, meta.characterName].some((v) => String(v || "").toLowerCase().includes(query))) continue;
         items.push(meta);
         if (items.length >= limit) break;
       }
     }
   }
   const hasMore = Boolean(lastScannedId && eligible.some((id) => id < lastScannedId!));
-  return { items, totalCount: ids.length, hasMore, nextCursor: hasMore ? lastScannedId : null };
+  const enriched = items.map((meta) => ({ ...meta, videoBytes: videoSizes.get(meta.h3JobId) ?? meta.videoBytes ?? null }));
+  const characters = [...new Set(enriched.map((meta) => cleanCharacterName(meta.characterName || "")).filter(Boolean))].sort();
+  return {
+    items: enriched,
+    totalCount: ids.length,
+    totalVideoBytes,
+    characters,
+    hasMore,
+    nextCursor: hasMore ? lastScannedId : null,
+  };
 }
 
 export async function serveR2Media(

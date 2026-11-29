@@ -225,8 +225,6 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
     const name = typeof raw.name === "string" ? raw.name.trim() : "";
     const family = normalizeFamily(raw.family);
     if (!name || !family) continue;
-    // Skip tools that require source video-only flow unless needed, keep text/image-to-video presets
-    if (family === "upscale" || family === "motion") continue;
 
     const preferred = Object.hasOwn(PREFERRED_PRESET_META, name) ? PREFERRED_PRESET_META[name] : undefined;
     const fallback = H3_DEFAULT_PRESETS.find((item) => item.name === name);
@@ -240,7 +238,7 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
         preferred?.label ||
         (typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : name),
       family,
-      inputKind: raw.input_kind === "video" ? "video" : "text",
+      inputKind: raw.input_kind === "video" || family === "upscale" ? "video" : "text",
       maxImages: typeof raw.max_images === "number" ? raw.max_images : fallback?.maxImages ?? 0,
       maxRefVideos:
         typeof raw.max_ref_videos === "number" ? raw.max_ref_videos : fallback?.maxRefVideos ?? 0,
@@ -264,8 +262,13 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
   const seenSlots = new Set<number>();
   const preferredList: Array<{ order: number; item: H3PresetInfo }> = [];
   const otherList: H3PresetInfo[] = [];
+  const extraList: H3PresetInfo[] = [];
 
   for (const item of items) {
+    if (item.family === "motion" || item.family === "upscale") {
+      if (item.available) extraList.push(item);
+      continue;
+    }
     const meta = Object.hasOwn(PREFERRED_PRESET_META, item.name) ? PREFERRED_PRESET_META[item.name] : undefined;
     if (meta) {
       const current = preferredList.find((entry) => entry.order === meta.order);
@@ -281,7 +284,12 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
   }
 
   preferredList.sort((a, b) => a.order - b.order);
-  return [...preferredList.map((entry) => entry.item), ...otherList];
+  return [
+    ...preferredList.map((entry) => entry.item),
+    ...otherList.filter((item) => item.inputKind !== "video"),
+    ...otherList.filter((item) => item.inputKind === "video"),
+    ...extraList,
+  ];
 }
 
 const PRESET_CACHE_MS = 60_000;
