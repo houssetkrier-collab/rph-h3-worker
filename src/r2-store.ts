@@ -301,13 +301,15 @@ export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: number): Promis
 
 export async function listR2Library(
   bucket: R2Bucket,
-  options: { limit?: number; cursor?: number | null; character?: string; q?: string } = {},
+  options: { limit?: number; cursor?: number | null; character?: string; q?: string; redact?: (value: string) => string } = {},
 ): Promise<LibraryPage> {
   const limit = Math.min(30, Math.max(1, Number.isSafeInteger(options.limit) ? Number(options.limit) : 20));
   const afterCursor = Number.isSafeInteger(options.cursor) && Number(options.cursor) > 0 ? Number(options.cursor) : null;
   const characterFilter = cleanCharacterName(options.character || "");
   const query = String(options.q || "").trim().toLowerCase();
+  const mask = options.redact ?? ((value: string) => value);
   let cursor: string | undefined;
+  let totalsTruncated = false;
   const ids: number[] = [];
   const videoSizes = new Map<number, number>();
 
@@ -326,6 +328,7 @@ export async function listR2Library(
     }
     if (!listed.truncated || !listed.cursor) break;
     cursor = listed.cursor;
+    if (page === 9) totalsTruncated = true;
   }
 
   ids.sort((a, b) => b - a);
@@ -353,7 +356,7 @@ export async function listR2Library(
         const meta = loaded[i];
         if (!meta) continue;
         if (characterFilter && cleanCharacterName(meta.characterName || "") !== characterFilter) continue;
-        if (query && ![meta.prompt, meta.characterName].some((v) => String(v || "").toLowerCase().includes(query))) continue;
+        if (query && ![meta.prompt, meta.characterName].some((v) => mask(String(v || "")).toLowerCase().includes(query))) continue;
         items.push(meta);
         if (items.length >= limit) break;
       }
@@ -366,6 +369,7 @@ export async function listR2Library(
     items: enriched,
     totalCount: ids.length,
     totalVideoBytes,
+    totalsTruncated,
     characters,
     hasMore,
     nextCursor: hasMore ? lastScannedId : null,

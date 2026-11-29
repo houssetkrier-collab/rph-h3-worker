@@ -81,6 +81,7 @@ export interface LibraryPage {
   items: StoredJobMeta[];
   totalCount: number;
   totalVideoBytes: number;
+  totalsTruncated: boolean;
   characters: string[];
   hasMore: boolean;
   nextCursor: number | null;

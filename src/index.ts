@@ -459,7 +459,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     };
     const bucket = env.H3_MEDIA;
     if (method === "GET" && path === "/__h3/api/library") {
-      if (!bucket) return h3Json({ r2Enabled: false, items: [], nextCursor: null, hasMore: false, totalCount: 0, totalVideoBytes: 0, characters: [] }, env, activeSecret);
+      if (!bucket) return h3Json({ r2Enabled: false, items: [], nextCursor: null, hasMore: false, totalCount: 0, totalVideoBytes: 0, totalsTruncated: false, characters: [] }, env, activeSecret);
       const rawLimit = Number(url.searchParams.get("limit") || 20);
       const rawCursor = Number(url.searchParams.get("cursor") || 0);
       const character = url.searchParams.get("character") || "";
@@ -469,6 +469,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         cursor: Number.isSafeInteger(rawCursor) && rawCursor > 0 ? rawCursor : null,
         character,
         q,
+        redact: (value) => redact(value, env, activeSecret),
       });
       return h3Json({ r2Enabled: true, ...page }, env, activeSecret);
     }

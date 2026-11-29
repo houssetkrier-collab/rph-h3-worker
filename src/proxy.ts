@@ -52,11 +52,17 @@ export async function proxyRpHubRequest(
 ): Promise<Response> {
   const requestUrl = new URL(request.url);
   const upstreamUrl = buildUpstreamUrl(requestUrl, env);
-  const isEntry = isMainHtmlPath(withoutBasePath(requestUrl.pathname, upstreamBasePath(env)));
+  const normalizedPath = withoutBasePath(requestUrl.pathname, upstreamBasePath(env));
+  const isEntry = isMainHtmlPath(normalizedPath);
 
   const forwardHeaders = new Headers();
   const copyHeaders = ["Accept", "Accept-Language", "Content-Type"];
   if (!isEntry) copyHeaders.push("Range", "If-Range", "If-None-Match", "If-Modified-Since");
+  const isTrustedGalleryLibrary = request.method === "GET" &&
+    normalizedPath === "/image/api/library" &&
+    Boolean(env.UPSTREAM_ORIGIN?.trim()) &&
+    new URL(upstreamUrl).origin !== DEFAULT_UPSTREAM_ORIGIN;
+  if (isTrustedGalleryLibrary) copyHeaders.push("x-rp-sync-password");
   for (const name of copyHeaders) {
     const value = request.headers.get(name);
     if (value) forwardHeaders.set(name, value);

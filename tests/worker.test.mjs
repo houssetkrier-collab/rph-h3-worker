@@ -613,7 +613,7 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   assert.deepEqual(await (await run(api + "/status", { headers })).json(), { ...expected, authenticated: true });
   assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
   assert.deepEqual(await (await run(api + "/library", { headers })).json(), {
-    r2Enabled: true, items: [{ ...meta, videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, characters: [],
+    r2Enabled: true, items: [{ ...meta, videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, totalsTruncated: false, characters: [],
   });
   const media = await run(mediaPath + "?download=1", { headers: { ...headers, Range: "bytes=0-1" } });
   assert.equal(media.status, 206);
@@ -1071,4 +1071,48 @@ test("Worker supports library search/totalVideoBytes/characters, batch-delete ca
   const after = await (await worker.fetch(req(api + "/library", withAuth()), testEnv, ctx)).json();
   assert.equal(after.totalCount, 0);
   assert.equal(after.totalVideoBytes, 0);
+  assert.equal(after.totalsTruncated, false);
+
+  // P1-4: q 搜索只匹配脱敏后文本，不能探测隐藏密钥；P2-8: 10 页列表截断时返回 totalsTruncated=true。
+  await bucket.put("h3/jobs/20/meta.json", JSON.stringify({
+    h3JobId: 20, preset: "standard_portrait", prompt: "暗夜 " + testEnv.H3_CARD_CODE + " 镜头", characterName: "林晚",
+    width: 720, height: 1280, seconds: 15, hasPoster: false, videoKey: "h3/jobs/20/video.mp4",
+    posterKey: null, createdAt: "2026-11-29T00:00:04Z", persistedAt: "2026-11-29T00:00:05Z",
+  }));
+  const leakProbe = await (await worker.fetch(req(api + "/library?q=" + encodeURIComponent("card-ok"), withAuth()), testEnv, ctx)).json();
+  assert.deepEqual(leakProbe.items, []);
+  const cleanSearch = await (await worker.fetch(req(api + "/library?q=" + encodeURIComponent("暗夜"), withAuth()), testEnv, ctx)).json();
+  assert.deepEqual(cleanSearch.items.map((i) => i.h3JobId), [20]);
+  assert.equal(cleanSearch.items[0].prompt, "暗夜 [已隐藏] 镜头");
+
+  const origList = bucket.list.bind(bucket);
+  bucket.list = async ({ cursor }) => ({
+    objects: [{ key: "h3/jobs/20/meta.json", size: 10 }, { key: "h3/jobs/20/video.mp4", size: 50 }],
+    truncated: true,
+    cursor: "c-" + (Number((cursor || "c-0").slice(2)) + 1),
+  });
+  try {
+    const truncatedRes = await (await worker.fetch(req(api + "/library", withAuth()), testEnv, ctx)).json();
+    assert.equal(truncatedRes.totalsTruncated, true);
+  } finally { bucket.list = origList; }
+});
+
+test("proxy forwards x-rp-sync-password only for GET /image/api/library on custom configured upstream", async (t) => {
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    seen.push({ url: String(url), password: new Headers(init.headers).get("x-rp-sync-password") });
+    return new Response("ok", { status: 200, headers: { "Content-Type": "application/json" } });
+  });
+  const ctx = makeContext();
+  // 默认 GitHub Pages 上游不透传密码。
+  await worker.fetch(req("/image/api/library", { headers: { "x-rp-sync-password": "secret-pass" } }), {}, ctx);
+  assert.equal(seen.at(-1).password, null);
+  // 自定义上游的普通路径不透传密码。
+  const customEnv = { UPSTREAM_ORIGIN: "https://my-rp.pages.dev", UPSTREAM_BASE_PATH: "" };
+  await worker.fetch(req("/", { headers: { "x-rp-sync-password": "secret-pass" } }), customEnv, ctx);
+  assert.equal(seen.at(-1).password, null);
+  // 自定义上游的 GET /image/api/library 透传密码。
+  await worker.fetch(req("/image/api/library", { headers: { "x-rp-sync-password": "secret-pass" } }), customEnv, ctx);
+  assert.equal(seen.at(-1).url, "https://my-rp.pages.dev/image/api/library");
+  assert.equal(seen.at(-1).password, "secret-pass");
 });
