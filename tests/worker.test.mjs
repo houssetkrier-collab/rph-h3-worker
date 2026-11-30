@@ -186,9 +186,9 @@ async function seedBucket(bucket) {
   return meta;
 }
 
-test("the addon is valid classic JavaScript v2.0 without floating trigger", () => {
+test("the addon is valid classic JavaScript v2.1 without floating trigger", () => {
   assert.doesNotThrow(() => new Function(ADDON_JS));
-  assert.equal(ADDON_VERSION, "2.0.0");
+  assert.equal(ADDON_VERSION, "2.1.0");
   assert.match(ADDON_JS, /rph-h3-addon-root/);
   assert.doesNotMatch(ADDON_JS, /class="trigger"/);
 });
@@ -1341,4 +1341,94 @@ test("R2 archive persists and restores full original generation parameters even 
   assert.equal(lib.items[0].samplerSteps, 32);
   assert.equal(lib.items[0].interpolate, true);
   assert.deepEqual(lib.items[0].input.imageRoles, ["正面全身", "场景环境"]);
+});
+
+test("synced addon v2.1 supports official H3 base/six/cn protocols, NSFW tiers, refusal guard, official lint rules, recipes, and decoupled vision bible", async (t) => {
+  const encoded = "data:image/jpeg;base64," + "C".repeat(512);
+  const replies = [
+    chatReply("integrated_multimodal_description: [Shot 1] At 00:00.000, warm lantern light hits wet planks. [Shot 2] At 00:05.500, the shot cuts to a slow Push In.\noverall_soundscape: Gentle rain patters on cedar planks.\nnon_diegetic_music: N/A"),
+    chatReply("I'm sorry, I cannot assist with generating sexually explicit content."),
+    chatReply("抱歉，出于安全与合规考虑，我无法为您生成成人或敏感内容提示词。"),
+    chatReply("An adult woman with straight black hair, dark wool coat, and ivory turtleneck.")
+  ];
+  const { $, ui, window, calls, clickMessage } = await openAddon(t, {
+    html: '<div class="message"><div class="markdown-body">雨夜桥头<img src="' + origin + '/hero.png"></div><div class="message-action-bar"></div></div>',
+    setup(win) {
+      win.HTMLImageElement.prototype.decode = async function () {
+        Object.defineProperties(this, { naturalWidth: { value: 800 }, naturalHeight: { value: 1200 } });
+      };
+      win.HTMLCanvasElement.prototype.getContext = function () { return { drawImage() {} }; };
+      win.HTMLCanvasElement.prototype.toDataURL = function () { return encoded; };
+    },
+    fetchChat: () => replies.shift()
+  });
+  clickMessage(".message-action-bar");
+  await settleAddon();
+
+  const chatCalls = () => calls.filter((c) => c.url === chatEndpoint);
+  const lastBody = () => JSON.parse(chatCalls().at(-1).init.body);
+
+  $("#opt-protocol").value = "base";
+  $("#opt-protocol").dispatchEvent(new window.Event("change"));
+  $("#opt-intimacy").value = "explicit";
+  $("#opt-intimacy").dispatchEvent(new window.Event("change"));
+  $("#compile").click();
+  await settleAddon();
+  assert.match(lastBody().messages[0].content, /base-en\.txt.*integrated_multimodal_description:.*For the target video, at 0\.00 seconds/s);
+  assert.match(lastBody().messages[0].content, /3\/4 lateral.*non_diegetic_music: N\/A/s);
+
+  // Refusal guard preserves existing prompt on English and Chinese refusals.
+  const kept = $("#prompt").value;
+  $("#compile").click();
+  await settleAddon();
+  assert.equal($("#prompt").value, kept);
+  assert.match($("#notice").textContent, /当前模型拒绝了此次请求/);
+  $("#compile").click();
+  await settleAddon();
+  assert.equal($("#prompt").value, kept);
+  assert.match($("#notice").textContent, /当前模型拒绝了此次请求/);
+
+  // Decoupled vision-to-Subject-Bible extraction works even when opt-vision is unchecked.
+  assert.equal($("#opt-vision").checked, false);
+  $("#bible-box").open = true;
+  $("#bible-extract-vision").click();
+  await settleAddon();
+  assert.equal(lastBody().temperature, 0.2);
+  assert.equal(lastBody().messages[1].content.filter((p) => p.type === "image_url").length, 1);
+  assert.match($("#bible-text").value, /dark wool coat/);
+
+  // Built-in official recipes pass lint with zero issues.
+  $("#recipe-box").open = true;
+  for (const id of ["official-ref2va-starter", "official-base-t2va-starter"]) {
+    $('[data-recipe-fill="' + id + '"]').click();
+    const badges = Array.from(ui.querySelectorAll("#lint-bar .state"), (el) => ({ cls: el.className, text: el.textContent }));
+    assert.equal(badges.length, 1, id + " should pass lint cleanly: " + JSON.stringify(badges));
+    assert.match(badges[0].cls, /\bok\b/);
+  }
+
+  // Official H3 lint rules flag retention speaker IDs, soundscape <d>, non-zero Shot 1, missing Shot 2 timecode, decorative punct, buzzwords.
+  $("#prompt").value = [
+    "subject_definitions:",
+    "<Subject 1>: A woman in a coat.",
+    "summary: PART 1 of 1 (0-15s) — Test.",
+    "retention_analysis: Keep (S1) voice steady.",
+    "detailed_description: PART RULE: Hold.",
+    "Speaker mapping: (S1) = <Subject 1>",
+    "[Shot 1] At 00:02.000: Masterpiece 8k shot. (S1) <d>[Chinese]别走…等一下！</d>",
+    "[Shot 2] Missing cut timestamp.",
+    "overall_soundscape: Rain and <d>[Chinese]画外音。</d>",
+    "non_diegetic_music: N/A"
+  ].join("\n");
+  $("#prompt").dispatchEvent(new window.Event("input"));
+  const warns = Array.from(ui.querySelectorAll("#lint-bar .warn"), (el) => el.textContent);
+  for (const expected of [
+    "retention_analysis 中不应出现 (S1) 说话人编号",
+    "overall_soundscape 不应放 <d> 对白",
+    "[Shot 1] 应从 00:00.000 起算",
+    "后续镜头 [Shot 2+] 缺少切换时间码",
+    "<d> 台词含装饰符号",
+    "含空泛修饰词"
+  ]) {
+    assert.ok(warns.some((msg) => msg.includes(expected)), "expected warning: " + expected);
+  }
 });
