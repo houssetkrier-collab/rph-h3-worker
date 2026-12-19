@@ -610,20 +610,20 @@ function renderFilm(p) {
             return act("extend", { count, budget });
           }),
         );
-      if (!p.job)
-        actions.append(
-          filmButton(
-            "删除项目",
-            () => window.confirm("删除该项目的全部片段、成片和凭据？此操作不可撤销。") && act("delete"),
-            "danger",
-          ),
-        );
     }
   }
   actions.append(
     filmButton("导出分镜", () => filmTextDownload(p, "txt")),
     filmButton("字幕 SRT", () => filmTextDownload(p, "srt")),
   );
+  if (!p.active && !p.pending && !p.job)
+    actions.append(
+      filmButton(
+        "删除项目",
+        () => window.confirm("删除该项目的全部片段、成片和凭据？此操作不可撤销。") && act("delete"),
+        "danger",
+      ),
+    );
   info.append(actions);
   const detail = (label, id) => {
     const d = element("details", "fold");
@@ -683,7 +683,16 @@ function renderFilm(p) {
         .join("\n"),
     ),
   );
-  const nodes = [info, plan];
+  const overviewCol = element("div", "film-overview-col");
+  overviewCol.append(info, plan);
+  const clipsCol = element("div", "film-clips-col");
+  const clipsHead = element("div", "film-clips-head");
+  clipsHead.append(
+    element("strong", "", "分镜片段"),
+    element("span", "hint", p.done + " / " + p.total + " 已完成"),
+  );
+  const clipsGroup = element("div", "fold-group");
+  clipsCol.append(clipsHead, clipsGroup);
   const editable = !p.active && !p.pending && !p.job;
   p.clips.forEach((clip, i) => {
     const take = clip.takes[clip.selected];
@@ -694,11 +703,23 @@ function renderFilm(p) {
         : clip.prompt
           ? "待拍摄"
           : "待分镜";
-    const [d, b] = detail(
-      filmTime(clip.start) + " – " + filmTime(clip.start + clip.seconds) + "　" + label,
-      "c" + i,
+    const d = element("details", "fold");
+    d.dataset.id = "c" + i;
+    d.open = expanded.has("c" + i);
+    const sum = element("summary");
+    const sumRow = element("span", "film-clip-summary");
+    const sumTime = element("span", "film-clip-time");
+    sumTime.append(
+      element("span", "film-clip-idx", "#" + String(i + 1).padStart(2, "0")),
+      filmTime(clip.start) + " – " + filmTime(clip.start + clip.seconds),
     );
-    d.querySelector("summary").className = clip.stale ? "film-warn" : take ? "film-done" : "";
+    sumRow.append(
+      sumTime,
+      element("span", "film-clip-badge " + (clip.stale ? "is-warn" : take ? "is-done" : clip.prompt ? "is-ready" : ""), label),
+    );
+    sum.append(sumRow);
+    const b = element("div", "fold-body");
+    d.append(sum, b);
     if (take) {
       const video = createPlayer(take.key);
       if (take.tail) video.poster = base + take.tail;
@@ -724,7 +745,7 @@ function renderFilm(p) {
     }
     if (!editable) {
       b.append(element("p", "film-text", clip.prompt || "等待分镜生成"));
-      nodes.push(d);
+      clipsGroup.append(d);
       return;
     }
     if (clip.stale) b.append(filmButton("已检查，保留当前衔接", () => act("keep", { index: i }), "soft"));
@@ -758,13 +779,14 @@ function renderFilm(p) {
     caption.placeholder = "本段字幕，如 [1-5s] 末班车到了";
     caption.setAttribute("aria-label", "第 " + (i + 1) + " 段字幕");
     b.append(
+      element("div", "film-clip-divider"),
       caption,
       element("p", "hint", "不写时间则显示前 6 秒。修改后可仅重新合片，不用重拍。"),
       filmButton("保存字幕", () => act("caption", { index: i, caption: caption.value })),
     );
-    nodes.push(d);
+    clipsGroup.append(d);
   });
-  container.replaceChildren(...nodes);
+  container.replaceChildren(overviewCol, clipsCol);
 }
 async function refreshStudio(quiet = false) {
   if (!dialog.open || selectedTab !== "studio" || !status?.authenticated) return;
@@ -775,6 +797,7 @@ async function refreshStudio(quiet = false) {
   setFilmPresets();
   if (!status.studioReady) {
     sessionReady = false;
+    film("health").dataset.state = "unready";
     film("health").textContent =
       "后台未配置。长片需要站点口令、D1、R2 和媒体进程。可先规划，设置口令后可拉取模型和单独生图。";
     estimateFilm();
@@ -784,6 +807,7 @@ async function refreshStudio(quiet = false) {
     const list = await request(filmEndpoint);
     if (!live()) return;
     sessionReady = true;
+    film("health").dataset.state = list.online ? "online" : "offline";
     film("health").textContent = list.online
       ? "后台最近在线 · 可关页继续"
       : "后台尚未签到 · 已提交项目将在媒体进程启动后处理";

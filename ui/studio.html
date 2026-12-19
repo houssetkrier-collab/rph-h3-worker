@@ -1,79 +1,89 @@
 <section id="studio" role="tabpanel" aria-labelledby="studio-tab" hidden>
-  <div class="row"><select aria-label="切换长片项目" id="film-list"><option value="">＋ 新建长片</option></select><button class="btn" type="button" id="film-refresh">刷新</button></div>
-  <div id="film-health" class="hint"></div>
+  <div class="film-topbar">
+    <div class="film-topbar-controls">
+      <select aria-label="切换长片项目" id="film-list"><option value="">＋ 新建长片</option></select>
+      <button class="btn" type="button" id="film-refresh">刷新</button>
+    </div>
+    <div id="film-health" class="film-health-pill" data-state="idle"></div>
+  </div>
   <div id="film-status" role="status" hidden></div>
   <div id="film-project" hidden></div>
   <div id="film-editor">
-    <div class="card">
-      <div class="field-head"><strong>剧情与镜头</strong><button type="button" class="btn sm soft" id="film-import">从创作页带入</button></div>
-      <input id="film-title" aria-label="片名" maxlength="80" placeholder="给这部片起个名字">
-      <textarea id="film-story" rows="4" maxlength="24000" aria-label="长片剧情" placeholder="选择聊天剧情后从创作页带入，或在此输入故事、角色设定和画面风格。"></textarea>
-      <div class="film-grid">
-        <label>总时长<select id="film-length"><option value="30">30 秒</option><option value="60">1 分钟</option><option value="90">90 秒</option><option value="120">2 分钟</option><option value="180">3 分钟</option><option value="240">4 分钟</option><option value="300" selected>5 分钟</option></select></label>
-        <label>执行方式<select id="film-mode"><option value="sample">先看两段样片</option><option value="auto">全自动合片</option><option value="review">逐段确认</option></select></label>
+    <div class="film-main-col">
+      <div class="card">
+        <div class="field-head"><strong>剧情与镜头</strong><button type="button" class="btn sm soft" id="film-import">从创作页带入</button></div>
+        <input id="film-title" aria-label="片名" maxlength="80" placeholder="给这部片起个名字">
+        <textarea id="film-story" rows="4" maxlength="24000" aria-label="长片剧情" placeholder="选择聊天剧情后从创作页带入，或在此输入故事、角色设定和画面风格。"></textarea>
+        <div class="film-grid">
+          <label>总时长<select id="film-length"><option value="30">30 秒</option><option value="60">1 分钟</option><option value="90">90 秒</option><option value="120">2 分钟</option><option value="180">3 分钟</option><option value="240">4 分钟</option><option value="300" selected>5 分钟</option></select></label>
+          <label>执行方式<select id="film-mode"><option value="sample">先看两段样片</option><option value="auto">全自动合片</option><option value="review">逐段确认</option></select></label>
+        </div>
+        <label>视频预设和单段时长<select id="film-preset"></select></label>
+        <label id="film-mix-box" hidden>中段节奏<select id="film-mix"></select></label>
+        <label class="check-row"><input type="checkbox" checked id="film-continuity">同一场景使用上一段的清晰尾帧接拍</label>
+        <label class="check-row"><input type="checkbox" id="film-manual">使用写好的逐段剧本，跳过 AI 分镜</label>
+        <div id="film-manual-box" hidden>
+          <button type="button" id="film-parts" class="btn sm">导入已生成的分部剧本</button>
+          <p class="hint">每段之间独占一行写 ===，切场段首可加 [切场]。段数需与目标一致。</p>
+          <textarea id="film-scripts" rows="6" aria-label="逐段剧本"></textarea>
+        </div>
       </div>
-      <label>视频预设和单段时长<select id="film-preset"></select></label>
-      <label id="film-mix-box" hidden>中段节奏<select id="film-mix"></select></label>
-      <label class="check-row"><input type="checkbox" checked id="film-continuity">同一场景使用上一段的清晰尾帧接拍</label>
-      <label class="check-row"><input type="checkbox" id="film-manual">使用写好的逐段剧本，跳过 AI 分镜</label>
-      <div id="film-manual-box" hidden>
-        <button type="button" id="film-parts" class="btn sm">导入已生成的分部剧本</button>
-        <p class="hint">每段之间独占一行写 ===，切场段首可加 [切场]。段数需与目标一致。</p>
-        <textarea id="film-scripts" rows="6" aria-label="逐段剧本"></textarea>
+      <div class="fold-group">
+        <details class="fold" id="film-connections">
+          <summary>分镜与图片模型</summary>
+          <div class="fold-body">
+            <div class="film-subhead">分镜与可选的看图复核</div>
+            <button class="btn sm" id="film-read-chat" type="button">载入当前分镜连接</button>
+            <p class="hint">仅在你点击后读取当前模型设置。请核对地址，后台只支持公网 HTTPS。</p>
+            <input id="film-chat-url" type="url" placeholder="API 根地址，如 https://api.example.com/v1" aria-label="长片分镜地址" autocomplete="off">
+            <input id="film-chat-key" type="password" autocomplete="off" placeholder="API Key" aria-label="长片分镜密钥">
+            <input id="film-chat-model" placeholder="输入或选择分镜模型" aria-label="长片分镜模型">
+            <div id="film-chat-catalog"></div>
+            <label class="check-row"><input type="checkbox" id="film-validate">每段用视觉模型检查人物与道具，另计请求</label>
+            <div class="film-subhead">生成参考图</div>
+            <select id="film-type" aria-label="图片协议"><option value="gpt">GPT Image</option><option value="seedream">豆包 Seedream 5.5</option></select>
+            <input id="film-img-url" type="url" placeholder="图片 API 根地址" aria-label="图片 API 地址" autocomplete="off" value="https://api.openai.com/v1">
+            <input id="film-img-key" type="password" autocomplete="off" placeholder="图片 API Key" aria-label="图片密钥">
+            <input id="film-img-model" placeholder="输入或选择图片模型 ID" aria-label="图片模型 ID">
+            <div id="film-img-catalog"></div>
+            <p class="hint">模型可手填。长片页密钥不写入浏览器存储。项目授权后连接会加密交给后台。</p>
+            <button class="btn sm danger" id="film-forget" type="button">清空长片页密钥</button>
+          </div>
+        </details>
+        <details class="fold" id="film-images">
+          <summary>参考图与角色一致性</summary>
+          <div class="fold-body">
+            <label class="check-row"><input type="checkbox" id="film-refs">带入创作页参考图，最多 4 张</label>
+            <div class="film-thumbs" id="film-thumbs"></div>
+            <p class="hint">勾选后会将这些图发给视频服务。补图时首图也会发给图片服务用于编辑。请先在创作页移除无关图片。</p>
+            <div class="row" id="film-roles">
+              <label class="check-row"><input type="checkbox" value="主角正面面部特写">面部</label>
+              <label class="check-row"><input type="checkbox" value="角色全身及完整服装">服装</label>
+              <label class="check-row"><input type="checkbox" value="主要场景，无人物">场景</label>
+              <label class="check-row"><input type="checkbox" value="关键道具特写">道具</label>
+            </div>
+            <p class="hint">勾选缺少的图，开拍后逐张生成。未勾选时不会自动调用图片模型。</p>
+            <textarea id="film-photo-prompt" rows="2" aria-label="单张参考图描述" placeholder="单独试画一张，写下人物、构图或编辑要求"></textarea>
+            <button class="btn" id="film-draw" type="button">生成一张并加入创作页 · 可能计费</button>
+            <div id="film-drawn" class="row"></div>
+          </div>
+        </details>
+        <details class="fold"><summary>费用与预算上限</summary><div class="fold-body">
+          <p class="hint">填写统一币种或点数的预算单价。留空仅限制次数。实际费用以上游账单为准。</p>
+          <div class="film-grid">
+            <label>视频 / 段<input type="number" min="0" step="any" id="cost-video"></label>
+            <label id="film-short-price" hidden>15 秒短段 / 段<input type="number" min="0" step="any" id="cost-short"></label>
+            <label>图片 / 张<input type="number" min="0" step="any" id="cost-images"></label>
+            <label>分镜或复核 / 次<input type="number" min="0" step="any" id="cost-text"></label>
+            <label>预计费用上限<input type="number" min="0" step="any" id="film-budget"></label>
+          </div>
+        </div></details>
       </div>
     </div>
-    <details class="fold" id="film-connections">
-      <summary>分镜与图片模型</summary>
-      <div class="fold-body">
-        <strong>分镜与可选的看图复核</strong>
-        <button class="btn sm" id="film-read-chat" type="button">载入当前分镜连接</button>
-        <p class="hint">仅在你点击后读取当前模型设置。请核对地址，后台只支持公网 HTTPS。</p>
-        <input id="film-chat-url" type="url" placeholder="API 根地址，如 https://api.example.com/v1" aria-label="长片分镜地址" autocomplete="off">
-        <input id="film-chat-key" type="password" autocomplete="off" placeholder="API Key" aria-label="长片分镜密钥">
-        <input id="film-chat-model" placeholder="输入或选择分镜模型" aria-label="长片分镜模型">
-        <div id="film-chat-catalog"></div>
-        <label class="check-row"><input type="checkbox" id="film-validate">每段用视觉模型检查人物与道具，另计请求</label>
-        <strong>生成参考图</strong>
-        <select id="film-type" aria-label="图片协议"><option value="gpt">GPT Image</option><option value="seedream">豆包 Seedream 5.5</option></select>
-        <input id="film-img-url" type="url" placeholder="图片 API 根地址" aria-label="图片 API 地址" autocomplete="off" value="https://api.openai.com/v1">
-        <input id="film-img-key" type="password" autocomplete="off" placeholder="图片 API Key" aria-label="图片密钥">
-        <input id="film-img-model" placeholder="输入或选择图片模型 ID" aria-label="图片模型 ID">
-        <div id="film-img-catalog"></div>
-        <p class="hint">模型可手填。长片页密钥不写入浏览器存储。项目授权后连接会加密交给后台。</p>
-        <button class="btn sm danger" id="film-forget" type="button">清空长片页密钥</button>
-      </div>
-    </details>
-    <details class="fold" id="film-images">
-      <summary>参考图与角色一致性</summary>
-      <div class="fold-body">
-        <label class="check-row"><input type="checkbox" id="film-refs">带入创作页参考图，最多 4 张</label>
-        <div class="film-thumbs" id="film-thumbs"></div>
-        <p class="hint">勾选后会将这些图发给视频服务。补图时首图也会发给图片服务用于编辑。请先在创作页移除无关图片。</p>
-        <div class="row" id="film-roles">
-          <label class="check-row"><input type="checkbox" value="主角正面面部特写">面部</label>
-          <label class="check-row"><input type="checkbox" value="角色全身及完整服装">服装</label>
-          <label class="check-row"><input type="checkbox" value="主要场景，无人物">场景</label>
-          <label class="check-row"><input type="checkbox" value="关键道具特写">道具</label>
-        </div>
-        <p class="hint">勾选缺少的图，开拍后逐张生成。未勾选时不会自动调用图片模型。</p>
-        <textarea id="film-photo-prompt" rows="2" aria-label="单张参考图描述" placeholder="单独试画一张，写下人物、构图或编辑要求"></textarea>
-        <button class="btn" id="film-draw" type="button">生成一张并加入创作页 · 可能计费</button>
-        <div id="film-drawn" class="row"></div>
-      </div>
-    </details>
-    <details class="fold"><summary>费用与预算上限</summary><div class="fold-body">
-      <p class="hint">填写统一币种或点数的预算单价。留空仅限制次数。实际费用以上游账单为准。</p>
-      <div class="film-grid">
-        <label>视频 / 段<input type="number" min="0" step="any" id="cost-video"></label>
-        <label id="film-short-price" hidden>15 秒短段 / 段<input type="number" min="0" step="any" id="cost-short"></label>
-        <label>图片 / 张<input type="number" min="0" step="any" id="cost-images"></label>
-        <label>分镜或复核 / 次<input type="number" min="0" step="any" id="cost-text"></label>
-        <label>预计费用上限<input type="number" min="0" step="any" id="film-budget"></label>
-      </div>
-    </div></details>
     <div class="card" id="film-summary">
       <div class="field-head"><strong id="film-duration"></strong><span id="film-count"></span></div>
       <div id="film-track" aria-hidden="true"></div>
+      <div class="film-track-legend" aria-hidden="true"><span><i></i>标准段</span><span><i class="short"></i>15 秒混排短段</span></div>
       <p class="hint" id="film-breakdown"></p>
       <p class="hint" id="film-targets"></p>
       <label class="check-row"><input type="checkbox" id="film-consent">我确认发送上述剧情和素材，并授权后台在次数上限内执行，最多 7 天。</label>

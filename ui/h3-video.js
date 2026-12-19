@@ -111,6 +111,7 @@
       border-radius: 20px 20px 0 0;
       box-shadow: var(--shadow);
     }
+    dialog:focus, dialog:focus-visible { outline: none; }
     dialog[open] { display: flex; flex-direction: column; }
     dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
     header {
@@ -147,22 +148,30 @@
     }
     .close:hover { background: var(--surface-2); color: var(--text); }
     .body {
+      --body-pad-b: calc(18px + env(safe-area-inset-bottom, 0px));
       min-height: 0;
       flex: 1 1 auto;
       overflow-y: auto;
       overscroll-behavior: contain;
-      padding: 12px max(14px, env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left));
+      padding: 12px max(14px, env(safe-area-inset-right)) var(--body-pad-b) max(14px, env(safe-area-inset-left));
       display: flex;
       flex-direction: column;
       gap: 12px;
     }
     .tabs {
+      position: sticky;
+      top: 0;
+      z-index: 6;
       display: grid;
       grid-template-columns: repeat(3,minmax(0,1fr));
       gap: 4px;
       padding: 4px;
       border-radius: 12px;
-      background: var(--surface-2);
+      background: color-mix(in srgb, var(--surface-2) 88%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid var(--line);
+      box-shadow: 0 4px 14px -10px rgba(15, 23, 42, 0.25);
     }
     .tabs button {
       min-height: 38px;
@@ -176,26 +185,85 @@
       align-items: center;
       justify-content: center;
       gap: 6px;
-      transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+      transition: color .08s ease;
     }
     .tabs [aria-selected="true"] {
       background: var(--surface);
       color: var(--text);
-      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+    }
+    :host([data-theme="dark"]) .tabs [aria-selected="true"] {
+      background: #363744;
+      color: #ffffff;
+      box-shadow: inset 0 0 0 1px var(--line-strong), 0 2px 6px rgba(0, 0, 0, 0.36);
     }
     .tab-badge {
       min-width: 19px; height: 19px; padding: 0 5px; border-radius: 999px;
       background: var(--accent); color: var(--accent-text);
       font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
     }
+    #workspace {
+      display: grid;
+      gap: 12px;
+      min-width: 0;
+    }
     .card {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 14px;
-      padding: 12px;
+      padding: 13px;
       display: grid;
       gap: 10px;
       min-width: 0;
+    }
+    .card.conn-card {
+      padding: 10px 12px;
+    }
+    .compose-primary, .compose-side {
+      display: grid;
+      gap: 12px;
+      min-width: 0;
+      align-content: start;
+    }
+    .compose-sticky-bar {
+      position: sticky;
+      bottom: calc(-1 * var(--body-pad-b));
+      z-index: 5;
+      display: grid;
+      grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+      gap: 8px;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+      margin: 4px 0 calc(-1 * var(--body-pad-b));
+      border-radius: 14px 14px 0 0;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-bottom: 0;
+      box-shadow: 0 -10px 26px -14px rgba(15, 23, 42, 0.24);
+    }
+    .compose-sticky-bar .btn {
+      min-height: 44px;
+      white-space: normal;
+      text-align: center;
+    }
+    .fold-group {
+      display: grid;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .fold-group > details.fold {
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      padding: 9px 12px;
+    }
+    .fold-group > details.fold + details.fold {
+      border-top: 1px solid var(--line);
+    }
+    .fold-group > details.fold[open] {
+      background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
     }
     .conn-summary {
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
@@ -249,6 +317,10 @@
       font-size: 14px;
       transition: border-color .15s ease, box-shadow .15s ease;
     }
+    input:not([type=file]):not([type=checkbox])::placeholder, textarea::placeholder {
+      color: var(--muted);
+      opacity: 0.92;
+    }
     input:not([type=file]):not([type=checkbox]):focus, select:focus, textarea:focus {
       outline: none;
       border-color: var(--accent);
@@ -284,6 +356,12 @@
       color: var(--accent-text);
     }
     .btn.primary:hover:not(:disabled) { background: var(--accent-hover); color: var(--accent-text); }
+    .btn.primary:disabled {
+      opacity: 1;
+      background: var(--surface-2);
+      border-color: var(--line);
+      color: var(--muted);
+    }
     .btn.soft {
       background: var(--accent-soft);
       border-color: transparent;
@@ -299,18 +377,25 @@
     }
     .chip:hover:not(:disabled) { background: var(--accent); color: var(--accent-text); }
     .ai-box {
-      padding: 10px 12px;
-      border-radius: 12px;
+      padding: 12px;
+      border-radius: 14px;
       background: var(--surface);
       border: 1px solid var(--line);
       display: grid;
-      gap: 8px;
+      gap: 10px;
       min-width: 0;
+    }
+    .ai-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .ai-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 7px;
+      gap: 8px;
     }
     .ai-grid > label:last-child:nth-child(odd) { grid-column: 1 / -1; }
     .ai-grid label { display: grid; gap: 3px; font-size: 11.5px; color: var(--muted); font-weight: 600; }
@@ -424,6 +509,14 @@
     .filter-pill.active { background: var(--accent); border-color: transparent; color: var(--accent-text); }
     .lib-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; align-items: center; }
     #lib-search { grid-column: 1 / -1; }
+    #empty {
+      padding: 32px 18px;
+      text-align: center;
+      border-radius: 14px;
+      border: 1px dashed var(--line-strong);
+      background: var(--surface);
+      font-size: 13px;
+    }
     .gallery-picker {
       display: grid; gap: 8px; padding: 10px;
       border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
@@ -499,7 +592,7 @@
     @media (min-width: 640px) {
       dialog {
         inset: 0 0 0 auto;
-        width: min(480px, 100vw);
+        width: min(500px, 100vw);
         max-height: none;
         height: 100%;
         border-radius: 18px 0 0 18px;
@@ -508,6 +601,11 @@
       }
       header { padding-inline: 18px; }
       .body { padding-inline: 18px; }
+    }
+    @media (min-width: 1024px) {
+      dialog {
+        width: min(560px, 100vw);
+      }
     }
     /* STUDIO_CSS */
     @media (prefers-reduced-motion: reduce) {
@@ -519,14 +617,14 @@
 
   const DRAWER_HTML = `
     <style>${DRAWER_STYLES}</style>
-    <dialog aria-labelledby="title">
+    <dialog aria-labelledby="title" tabindex="-1">
       <header>
         <div class="head-title">
           <span class="head-icon">${FILM_ICON_SVG}</span>
           <h2 id="title">H3 视频</h2>
           <span class="conn-pill" id="conn-pill" hidden></span>
         </div>
-        <button class="close" type="button" aria-label="关闭" autofocus>×</button>
+        <button class="close" type="button" aria-label="关闭">×</button>
       </header>
       <div class="body">
         <p class="hint" id="loading" role="status">正在连接 H3 服务…</p>
@@ -548,7 +646,7 @@
           <!-- STUDIO_HTML -->
 
           <section id="compose" role="tabpanel" aria-labelledby="compose-tab" style="display:grid;gap:12px;">
-            <div class="card" id="conn-box">
+            <div class="card conn-card" id="conn-box">
               <div class="conn-summary" id="conn-summary" hidden>
                 <div class="conn-info">
                   <span class="dot ok"></span>
@@ -591,46 +689,51 @@
             </div>
 
             <form id="job-form">
-              <div class="field">
-                <label for="preset">视频预设</label>
-                <select id="preset" required></select>
-                <p class="hint" id="preset-info" hidden></p>
-              </div>
+              <div class="compose-primary">
+                <div class="card">
+                  <div class="field">
+                    <label for="preset">视频预设</label>
+                    <select id="preset" required></select>
+                    <p class="hint" id="preset-info" hidden></p>
+                  </div>
 
-              <div class="field">
-                <div class="field-head">
-                  <label for="prompt">视频提示词</label>
-                  <span class="hint" id="prompt-count"></span>
+                  <div class="field">
+                    <div class="field-head">
+                      <label for="prompt">视频提示词</label>
+                      <span class="hint" id="prompt-count"></span>
+                    </div>
+                    <textarea id="prompt" rows="5" placeholder="描述画面、动作、运镜与声音，或点下方「AI 生成分镜」忠实转译当前剧情"></textarea>
+                    <div class="row" id="lint-bar" hidden></div>
+                    <details class="fold" id="timeline-preview" hidden>
+                      <summary>镜头时间轴</summary>
+                      <div class="fold-body" id="timeline-content"></div>
+                    </details>
+                    <div class="row" id="refine-bar" hidden>
+                      <button class="btn sm soft" id="refine-continue" type="button" hidden>继续补全</button>
+                      <button class="btn sm soft" id="refine-autofix" type="button" hidden>按体检项自动修复</button>
+                      <button class="btn sm" id="refine-trim" type="button">压缩字数</button>
+                      <button class="btn sm" id="refine-dialogue" type="button">润色台词</button>
+                      <button class="btn sm" id="refine-liveness" type="button">防呆滞/闭嘴</button>
+                      <button class="btn sm" id="refine-camera" type="button">强运镜</button>
+                      <button class="btn sm" id="refine-audio" type="button">升声景</button>
+                      <input id="refine-input" type="text" aria-label="局部微调指令" placeholder="局部微调指令，如：把 Shot 3 改近景特写、雨下大一点">
+                      <button class="btn sm" id="refine-apply" type="button">微调</button>
+                    </div>
+                    <div class="row" id="mentions" hidden></div>
+                  </div>
                 </div>
-                <textarea id="prompt" rows="5" placeholder="描述画面、动作、运镜与声音，或点下方「AI 生成分镜」忠实转译当前剧情"></textarea>
-                <div class="row" id="lint-bar" hidden></div>
-                <details class="fold" id="timeline-preview" hidden>
-                  <summary>镜头时间轴</summary>
-                  <div class="fold-body" id="timeline-content"></div>
-                </details>
-                <div class="row" id="refine-bar" hidden>
-                  <button class="btn sm soft" id="refine-continue" type="button" hidden>继续补全</button>
-                  <button class="btn sm soft" id="refine-autofix" type="button" hidden>按体检项自动修复</button>
-                  <button class="btn sm" id="refine-trim" type="button">压缩字数</button>
-                  <button class="btn sm" id="refine-dialogue" type="button">润色台词</button>
-                  <button class="btn sm" id="refine-liveness" type="button">防呆滞/闭嘴</button>
-                  <button class="btn sm" id="refine-camera" type="button">强运镜</button>
-                  <button class="btn sm" id="refine-audio" type="button">升声景</button>
-                  <input id="refine-input" type="text" aria-label="局部微调指令" placeholder="局部微调指令，如：把 Shot 3 改近景特写、雨下大一点">
-                  <button class="btn sm" id="refine-apply" type="button">微调</button>
-                </div>
-                <div class="row" id="mentions" hidden></div>
-              </div>
 
-              <div class="ai-box">
-                <div class="row">
-                  <button class="btn soft" id="compile" type="button">✨ AI 生成分镜</button>
-                  <select id="compile-model" aria-label="AI 分镜模型" style="width:auto;min-height:36px;padding:4px 8px;font-size:12.5px;">
-                    <option value="current">当前模型</option>
-                    <option value="fast">快速模型</option>
-                  </select>
-                  <button class="btn sm" id="undo-compile" type="button" hidden>撤销</button>
-                </div>
+                <div class="ai-box">
+                  <div class="ai-head">
+                    <div class="row">
+                      <button class="btn soft" id="compile" type="button">✨ AI 生成分镜</button>
+                      <select id="compile-model" aria-label="AI 分镜模型" style="width:auto;min-height:36px;padding:4px 8px;font-size:12.5px;">
+                        <option value="current">当前模型</option>
+                        <option value="fast">快速模型</option>
+                      </select>
+                      <button class="btn sm" id="undo-compile" type="button" hidden>撤销</button>
+                    </div>
+                  </div>
                 <div class="ai-grid">
                   <label>还原策略
                     <select id="opt-fidelity">
@@ -724,34 +827,36 @@
                     <button class="btn sm" id="dlg-add-images" type="button"></button>
                   </div>
                 </div>
-                <details class="fold" id="bible-box">
-                  <summary>角色视觉档案与三视图（可选，跨视频锁脸锁衣）</summary>
-                  <div class="fold-body">
-                    <textarea id="bible-text" rows="3" aria-label="角色视觉档案" placeholder="英文视觉外貌、身高体格、默认服装与声线锚点，保存后跨视频自动复用"></textarea>
-                    <div class="row">
-                      <button class="btn sm" id="bible-extract" type="button">从角色卡提炼</button>
-                      <button class="btn sm soft" id="bible-extract-vision" type="button">从参考图提取档案</button>
-                      <button class="btn sm" id="bible-clear" type="button">清空</button>
+                <div class="fold-group">
+                  <details class="fold" id="bible-box">
+                    <summary>角色视觉档案与三视图（可选，跨视频锁脸锁衣）</summary>
+                    <div class="fold-body">
+                      <textarea id="bible-text" rows="3" aria-label="角色视觉档案" placeholder="英文视觉外貌、身高体格、默认服装与声线锚点，保存后跨视频自动复用"></textarea>
+                      <div class="row">
+                        <button class="btn sm" id="bible-extract" type="button">从角色卡提炼</button>
+                        <button class="btn sm soft" id="bible-extract-vision" type="button">从参考图提取档案</button>
+                        <button class="btn sm" id="bible-clear" type="button">清空</button>
+                      </div>
+                      <div class="row">
+                        <select id="profile-variant" aria-label="角色形态"></select>
+                        <input id="profile-variant-name" type="text" aria-label="新形态名" placeholder="新形态名（如：战损/礼服）" style="flex:1 1 110px;min-height:32px;font-size:12.5px;">
+                        <button class="btn sm" id="profile-add-variant" type="button">+ 形态</button>
+                        <button class="btn sm danger" id="profile-del-variant" type="button">删形态</button>
+                      </div>
+                      <div id="profile-slots"></div>
+                      <div class="row">
+                        <label class="check-row"><input id="profile-auto-load" type="checkbox"><span>进入角色自动载入三视图</span></label>
+                        <button class="btn sm soft" id="profile-load-refs" type="button">载入本形态三视图</button>
+                      </div>
                     </div>
-                    <div class="row">
-                      <select id="profile-variant" aria-label="角色形态"></select>
-                      <input id="profile-variant-name" type="text" aria-label="新形态名" placeholder="新形态名（如：战损/礼服）" style="flex:1 1 110px;min-height:32px;font-size:12.5px;">
-                      <button class="btn sm" id="profile-add-variant" type="button">+ 形态</button>
-                      <button class="btn sm danger" id="profile-del-variant" type="button">删形态</button>
+                  </details>
+                  <details class="fold" id="recipe-box">
+                    <summary>精选 H3 镜头配方（官方/社区实测 · 8 套）</summary>
+                    <div class="fold-body">
+                      <div class="recipe-list" id="recipe-list"></div>
                     </div>
-                    <div id="profile-slots"></div>
-                    <div class="row">
-                      <label class="check-row"><input id="profile-auto-load" type="checkbox"><span>进入角色自动载入三视图</span></label>
-                      <button class="btn sm soft" id="profile-load-refs" type="button">载入本形态三视图</button>
-                    </div>
-                  </div>
-                </details>
-                <details class="fold" id="recipe-box">
-                  <summary>精选 H3 镜头配方（官方/社区实测 · 8 套）</summary>
-                  <div class="fold-body">
-                    <div class="recipe-list" id="recipe-list"></div>
-                  </div>
-                </details>
+                  </details>
+                </div>
                 <div class="field" id="beat-sheet-box" hidden>
                   <div class="row"><button class="btn sm soft" id="gen-beats" type="button">✨ 先出中文分部大纲</button></div>
                   <textarea id="beat-sheet" rows="4" aria-label="中文分部大纲" placeholder="先用中文大纲核对节奏与伏笔，再按所选格式逐部生成分镜"></textarea>
@@ -763,120 +868,129 @@
                   </div>
                   <div id="parts-list"></div>
                 </div>
-                <details class="fold" id="director-extra-box">
-                  <summary>自定义追加导演指令（可选）</summary>
-                  <div class="fold-body">
-                    <textarea id="director-extra" rows="2" aria-label="自定义追加导演指令" placeholder="可选：补充画风偏好、镜头禁忌或固定口吻，自动追加到导演协议末尾"></textarea>
-                    <div class="row"><button class="btn sm" id="director-extra-clear" type="button">清空</button></div>
-                  </div>
-                </details>
-                <details class="fold" id="custom-ai-box">
-                  <summary id="custom-ai-summary">独立分镜 API 设置（可选，默认复用 RP-Hub）</summary>
-                  <div class="fold-body">
-                    <label class="check-row">
-                      <input id="custom-ai-enabled" type="checkbox">
-                      <span>启用独立分镜 API（绕过主聊天模型或跨域限制）</span>
-                    </label>
-                    <div class="field">
-                      <label for="custom-ai-url">API 基础地址</label>
-                      <input id="custom-ai-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off">
+                <div class="fold-group">
+                  <details class="fold" id="director-extra-box">
+                    <summary>自定义追加导演指令（可选）</summary>
+                    <div class="fold-body">
+                      <textarea id="director-extra" rows="2" aria-label="自定义追加导演指令" placeholder="可选：补充画风偏好、镜头禁忌或固定口吻，自动追加到导演协议末尾"></textarea>
+                      <div class="row"><button class="btn sm" id="director-extra-clear" type="button">清空</button></div>
                     </div>
-                    <div class="field">
-                      <label for="custom-ai-key">API 密钥</label>
-                      <input id="custom-ai-key" type="password" placeholder="sk-..." autocomplete="off">
+                  </details>
+                  <details class="fold" id="custom-ai-box">
+                    <summary id="custom-ai-summary">独立分镜 API 设置（可选，默认复用 RP-Hub）</summary>
+                    <div class="fold-body">
+                      <label class="check-row">
+                        <input id="custom-ai-enabled" type="checkbox">
+                        <span>启用独立分镜 API（绕过主聊天模型或跨域限制）</span>
+                      </label>
+                      <div class="field">
+                        <label for="custom-ai-url">API 基础地址</label>
+                        <input id="custom-ai-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off">
+                      </div>
+                      <div class="field">
+                        <label for="custom-ai-key">API 密钥</label>
+                        <input id="custom-ai-key" type="password" placeholder="sk-..." autocomplete="off">
+                      </div>
+                      <div class="field">
+                        <label for="custom-ai-model">模型名称</label>
+                        <input id="custom-ai-model" type="text" placeholder="输入或从列表选择" autocomplete="off">
+                        <div id="custom-catalog"></div>
+                      </div>
+                      <label class="check-row"><input id="custom-ai-omit-temp" type="checkbox"><span>不发送 temperature（兼容推理模型）</span></label>
+                      <div class="field"><label for="custom-ai-max-tokens">最大输出 Token（可选，留空由接口默认）</label><input id="custom-ai-max-tokens" type="number" min="256" max="65536" placeholder="例如 4096 / 8192"></div>
+                      <label class="check-row"><input id="custom-ai-proxy" type="checkbox"><span>经由站点服务端转发分镜请求（解决浏览器跨域 CORS）</span></label>
+                      <div class="row">
+                        <button class="btn sm danger" id="custom-ai-clear" type="button">清空并复用 RP-Hub</button>
+                      </div>
                     </div>
-                    <div class="field">
-                      <label for="custom-ai-model">模型名称</label>
-                      <input id="custom-ai-model" type="text" placeholder="输入或从列表选择" autocomplete="off">
-                      <div id="custom-catalog"></div>
+                  </details>
+                  <details class="fold" id="debug-box" hidden>
+                    <summary>最近一次分镜请求调试</summary>
+                    <div class="fold-body"><p class="hint" id="debug-meta"></p><pre id="debug-payload"></pre><div class="row"><button class="btn sm" id="debug-copy" type="button">复制脱敏请求</button></div></div>
+                  </details>
+                </div>
+              </div>
+              </div>
+
+              <div class="compose-side">
+                <div class="card">
+                  <div class="field">
+                    <div class="field-head">
+                      <span class="field-label">参考图（点图下标签可切用途）</span>
+                      <span class="hint" id="ref-count"></span>
                     </div>
-                    <label class="check-row"><input id="custom-ai-omit-temp" type="checkbox"><span>不发送 temperature（兼容推理模型）</span></label>
-                    <div class="field"><label for="custom-ai-max-tokens">最大输出 Token（可选，留空由接口默认）</label><input id="custom-ai-max-tokens" type="number" min="256" max="65536" placeholder="例如 4096 / 8192"></div>
-                    <label class="check-row"><input id="custom-ai-proxy" type="checkbox"><span>经由站点服务端转发分镜请求（解决浏览器跨域 CORS）</span></label>
+                    <div id="refs" class="refs"></div>
                     <div class="row">
-                      <button class="btn sm danger" id="custom-ai-clear" type="button">清空并复用 RP-Hub</button>
+                      <button class="btn sm" id="add-avatar" type="button" hidden>+ 角色头像</button>
+                      <button class="btn sm" id="add-user-avatar" type="button" hidden>+ 我的头像</button>
+                      <button class="btn sm" id="pick-gallery" type="button" aria-controls="gallery-picker" aria-expanded="false">+ 图库选图</button>
+                      <label class="btn sm photo" id="photo-label">从相册选图<input id="photos" type="file" accept="image/*" multiple aria-label="从相册选图"></label>
+                    </div>
+                    <div class="gallery-picker" id="gallery-picker" hidden>
+                      <div class="row">
+                        <button class="filter-pill" id="gallery-char" type="button">当前角色</button>
+                        <button class="filter-pill" id="gallery-all" type="button">全部角色</button>
+                        <button class="btn sm" id="gallery-refresh" type="button">刷新</button>
+                        <button class="btn sm" id="gallery-close" type="button">完成</button>
+                      </div>
+                      <p class="hint" id="gallery-slot-hint" hidden></p>
+                      <p class="hint" id="gallery-status" role="status"></p>
+                      <div class="gallery-grid" id="gallery-grid" hidden></div>
+                      <div class="gallery-pager" id="gallery-pager" hidden>
+                        <button class="btn sm" id="gallery-prev" type="button">上一页</button>
+                        <span class="hint" id="gallery-page-info"></span>
+                        <button class="btn sm" id="gallery-next" type="button">下一页</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <details class="fold" id="advanced-box" hidden>
+                  <summary>高级参数与参考音视频</summary>
+                  <div class="fold-body">
+                    <div class="field" id="seconds-field" hidden>
+                      <label for="opt-seconds">视频时长（秒）</label>
+                      <select id="opt-seconds"></select>
+                    </div>
+                    <div class="field">
+                      <label for="opt-interpolate">补帧</label>
+                      <select id="opt-interpolate">
+                        <option value="">预设默认</option>
+                        <option value="true">开启补帧</option>
+                        <option value="false">关闭补帧</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="opt-resolution">分辨率</label>
+                      <select id="opt-resolution">
+                        <option value="">预设默认</option>
+                        <option value="720x1280">720 × 1280</option>
+                        <option value="1280x720">1280 × 720</option>
+                        <option value="1024x1024">1024 × 1024</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="opt-steps">采样步数</label>
+                      <input id="opt-steps" type="number" min="1" max="100" placeholder="预设默认">
+                    </div>
+                    <div class="field" id="ref-video-field" hidden>
+                      <div class="field-head"><span class="field-label">参考视频（≤ 64 MB）</span><span class="hint" id="ref-video-count"></span></div>
+                      <div class="media-list" id="ref-videos"></div>
+                      <label class="btn sm photo" id="ref-video-label">添加参考视频<input id="ref-video-input" type="file" accept="video/*" aria-label="添加参考视频"></label>
+                    </div>
+                    <div class="field" id="ref-audio-field" hidden>
+                      <div class="field-head"><span class="field-label">参考音频 / 声线（≤ 40 MB）</span><span class="hint" id="ref-audio-count"></span></div>
+                      <div class="media-list" id="ref-audios"></div>
+                      <label class="btn sm photo" id="ref-audio-label">添加参考音频<input id="ref-audio-input" type="file" accept="audio/*" aria-label="添加参考音频"></label>
                     </div>
                   </div>
                 </details>
-                <details class="fold" id="debug-box" hidden>
-                  <summary>最近一次分镜请求调试</summary>
-                  <div class="fold-body"><p class="hint" id="debug-meta"></p><pre id="debug-payload"></pre><div class="row"><button class="btn sm" id="debug-copy" type="button">复制脱敏请求</button></div></div>
-                </details>
               </div>
 
-              <div class="field">
-                <div class="field-head">
-                  <span class="field-label">参考图（点图下标签可切用途）</span>
-                  <span class="hint" id="ref-count"></span>
-                </div>
-                <div id="refs" class="refs"></div>
-                <div class="row">
-                  <button class="btn sm" id="add-avatar" type="button" hidden>+ 角色头像</button>
-                  <button class="btn sm" id="add-user-avatar" type="button" hidden>+ 我的头像</button>
-                  <button class="btn sm" id="pick-gallery" type="button" aria-controls="gallery-picker" aria-expanded="false">+ 图库选图</button>
-                  <label class="btn sm photo" id="photo-label">从相册选图<input id="photos" type="file" accept="image/*" multiple aria-label="从相册选图"></label>
-                </div>
-                <div class="gallery-picker" id="gallery-picker" hidden>
-                  <div class="row">
-                    <button class="filter-pill" id="gallery-char" type="button">当前角色</button>
-                    <button class="filter-pill" id="gallery-all" type="button">全部角色</button>
-                    <button class="btn sm" id="gallery-refresh" type="button">刷新</button>
-                    <button class="btn sm" id="gallery-close" type="button">完成</button>
-                  </div>
-                  <p class="hint" id="gallery-slot-hint" hidden></p>
-                  <p class="hint" id="gallery-status" role="status"></p>
-                  <div class="gallery-grid" id="gallery-grid" hidden></div>
-                  <div class="gallery-pager" id="gallery-pager" hidden>
-                    <button class="btn sm" id="gallery-prev" type="button">上一页</button>
-                    <span class="hint" id="gallery-page-info"></span>
-                    <button class="btn sm" id="gallery-next" type="button">下一页</button>
-                  </div>
-                </div>
+              <div class="compose-sticky-bar">
+                <button class="btn soft" id="to-studio" type="button">转制作长片</button>
+                <button class="btn primary" id="generate" type="submit">生成视频</button>
               </div>
-
-              <details class="fold" id="advanced-box" hidden>
-                <summary>高级参数与参考音视频</summary>
-                <div class="fold-body">
-                  <div class="field" id="seconds-field" hidden>
-                    <label for="opt-seconds">视频时长（秒）</label>
-                    <select id="opt-seconds"></select>
-                  </div>
-                  <div class="field">
-                    <label for="opt-interpolate">补帧</label>
-                    <select id="opt-interpolate">
-                      <option value="">预设默认</option>
-                      <option value="true">开启补帧</option>
-                      <option value="false">关闭补帧</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="opt-resolution">分辨率</label>
-                    <select id="opt-resolution">
-                      <option value="">预设默认</option>
-                      <option value="720x1280">720 × 1280</option>
-                      <option value="1280x720">1280 × 720</option>
-                      <option value="1024x1024">1024 × 1024</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="opt-steps">采样步数</label>
-                    <input id="opt-steps" type="number" min="1" max="100" placeholder="预设默认">
-                  </div>
-                  <div class="field" id="ref-video-field" hidden>
-                    <div class="field-head"><span class="field-label">参考视频（≤ 64 MB）</span><span class="hint" id="ref-video-count"></span></div>
-                    <div class="media-list" id="ref-videos"></div>
-                    <label class="btn sm photo" id="ref-video-label">添加参考视频<input id="ref-video-input" type="file" accept="video/*" aria-label="添加参考视频"></label>
-                  </div>
-                  <div class="field" id="ref-audio-field" hidden>
-                    <div class="field-head"><span class="field-label">参考音频 / 声线（≤ 40 MB）</span><span class="hint" id="ref-audio-count"></span></div>
-                    <div class="media-list" id="ref-audios"></div>
-                    <label class="btn sm photo" id="ref-audio-label">添加参考音频<input id="ref-audio-input" type="file" accept="audio/*" aria-label="添加参考音频"></label>
-                  </div>
-                </div>
-              </details>
-
-              <button class="btn soft full" id="to-studio" type="button">制作长片 · 自动分段与合片</button>
-              <button class="btn primary full" id="generate" type="submit">生成视频</button>
             </form>
           </section>
 
@@ -1681,6 +1795,7 @@
       if (restoreDraft && !submitting && tab === "compose") loadDialogueHistory(null, null, true);
       lastTrigger = source || document.activeElement;
       dialog.showModal();
+      dialog.focus?.({ preventScroll: true });
       dialog.append(toast);
     }
     selectTab(tab, false, restoreDraft && !freshOpen);
