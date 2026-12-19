@@ -186,9 +186,9 @@ async function seedBucket(bucket) {
   return meta;
 }
 
-test("the addon is valid classic JavaScript v2.2 without floating trigger", () => {
+test("the addon is valid classic JavaScript v3 without floating trigger", () => {
   assert.doesNotThrow(() => new Function(ADDON_JS));
-  assert.equal(ADDON_VERSION, "2.2.0");
+  assert.equal(ADDON_VERSION, "3.0.0");
   assert.match(ADDON_JS, /rph-h3-addon-root/);
   assert.doesNotMatch(ADDON_JS, /class="trigger"/);
 });
@@ -964,7 +964,8 @@ test("opaque job IDs survive submission, polling, cancellation, archival, playba
   }
   assert.deepEqual(deleted, []);
   assert.deepEqual((await (await batch([jobId, 42, "42", "0042"])).json()).deleted, [jobId, 42, "0042"]);
-  assert.deepEqual(deleted, [jobId, "42", "0042"]);
+  // Upstream DELETEs run concurrently. Only the API response above is ordered.
+  assert.deepEqual([...deleted].sort(), [jobId, "42", "0042"].sort());
   assert.equal((await run(path)).status, 404);
 });
 
@@ -1783,4 +1784,63 @@ test("addon supports official H3 base/six/cn protocols, NSFW tiers, refusal guar
   ]) {
     assert.ok(warns.some((msg) => msg.includes(expected)), "expected warning: " + expected);
   }
+});
+
+test("studio allows five-minute plans, imports chat, counts requests and avoids persisting film credentials",async(t)=>{
+  const {window,$,calls,ui}=await openAddon(t,{fetchChat:()=>Response.json({items:[]})});
+  const change=(sel,value)=>{$(sel).value=value;$(sel).dispatchEvent(new window.Event("change",{bubbles:true}));};
+  change("#opt-total-duration","300");
+  $("#prompt").value="夜色中的列车进站。";
+  $("#to-studio").click();
+  await settleAddon();
+  assert.equal($("#studio").hidden,false);
+  assert.match($("#film-story").value,/列车/);
+  assert.equal($("#film-length").value,"300");
+  assert.equal(ui.querySelectorAll("#film-track i").length,20);
+  assert.match($("#film-count").textContent,/41/);
+  $("#film-preset").value=JSON.stringify([landscape.name,30]);
+  $("#film-preset").dispatchEvent(new window.Event("input",{bubbles:true}));
+  assert.equal(ui.querySelectorAll("#film-track i").length,10);
+  assert.match($("#film-count").textContent,/21/);
+  $("#film-roles input").click();assert.match($("#film-count").textContent,/22/);
+  $("#film-manual").click();assert.match($("#film-count").textContent,/11/);
+  $("#film-read-chat").click();await settleAddon();
+  assert.equal($("#film-chat-key").value,chatKey);
+  assert.ok(!JSON.stringify(window.localStorage).includes(chatKey));
+  $("#film-chat-url").value="https://other.example/api/v3";
+  $("#film-chat-url").dispatchEvent(new window.Event("input",{bubbles:true}));
+  assert.equal($("#film-chat-key").value,"");
+  assert.equal($("#film-create").disabled,true);
+  assert.ok(calls.every(c=>!c.init.method||c.init.method==="GET"));
+});
+test("custom model pull searches and fills the actual completion endpoint without a trial request",async(t)=>{
+  const {window,$,calls}=await openAddon(t,{fetchChat:(url)=>url.endsWith("/models")?
+    Response.json({items:[{id:"model/A",domain:"LLM"},{id:"model/B",domain:"VLM"}]}):chatReply("小雨过桥")});
+  $("#custom-ai-enabled").checked=true;
+  $("#custom-ai-url").value="https://api.example/api/v3";
+  $("#custom-ai-url").dispatchEvent(new window.Event("input"));
+  $("#custom-ai-key").value="new-test-key";
+  $("#custom-catalog button").click();await settleAddon();
+  const menu=$("#custom-catalog select");
+  assert.equal(menu.options.length,3);
+  const search=$("#custom-catalog input");search.value="VLM";search.dispatchEvent(new window.Event("input"));
+  assert.equal(menu.options.length,2);menu.value="model/B";menu.dispatchEvent(new window.Event("change"));
+  assert.equal($("#custom-ai-model").value,"model/B");
+  assert.equal(calls.filter(c=>c.path.includes("completions")).length,0);
+  $("#prompt").value="小雨";$("#compile").click();await settleAddon();
+  assert.equal(calls.find(c=>c.path.includes("completions")).url,"https://api.example/api/v3/chat/completions");
+});
+test("five minute Chinese screenplay compiles ten parts and restores draft after re-opening",async(t)=>{
+  const {window,$,ui,calls}=await openAddon(t,{fetchChat:()=>chatReply("[0-15s] 她走进车站。\n[15-30s] 列车缓缓进站。\n环境声场：雨声\n背景配乐：无")});
+  $("#prompt").value="旅途";
+  for(const [id,v] of [["#opt-protocol","cn"],["#opt-total-duration","300"]]){
+    $(id).value=v;$(id).dispatchEvent(new window.Event("change"));
+  }
+  $("#compile").click();await settleAddon();
+  assert.equal(ui.querySelectorAll("#parts-list .part-card").length,10);
+  const chatCalls=calls.filter(x=>x.url===chatEndpoint);
+  assert.equal(chatCalls.length,10);assert.match(chatCalls.at(-1).init.body,/270–300s/);
+  $("dialog").close();window.RPH_H3_OPEN("compose");await settleAddon();
+  assert.equal($("#opt-total-duration").value,"300");
+  assert.equal(ui.querySelectorAll("#parts-list .part-card").length,10);
 });

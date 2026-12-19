@@ -1,4 +1,6 @@
 import { ADDON_JS, ADDON_VERSION } from "./addon-script.ts";
+import { studio, studioReady } from "./films.ts";
+import { standalone } from "./standalone.ts";
 import {
   BASE_COOKIE_NAME,
   buildAuthCookieHeader,
@@ -345,6 +347,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     if (path !== "/__h3" && !path.startsWith("/__h3/")) {
       return await proxyRpHubRequest(request, env, ADDON_VERSION);
     }
+    if (method === "GET" && path === "/__h3/studio") return standalone();
     if (method === "GET" && path === "/__h3/addon.js") {
       return new Response(ADDON_JS, {
         headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" },
@@ -391,6 +394,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         serverCardConfigured: Boolean(serverBase && envCard),
         r2Enabled: Boolean(env.H3_MEDIA),
         addonVersion: ADDON_VERSION,
+        ...(authed && studioReady(env) ? {studioReady:true} : {}),
       });
     }
     if (method === "POST" && path === "/__h3/api/auth") {
@@ -405,6 +409,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     if (method === "POST" && path === "/__h3/api/logout") {
       return json({ authenticated: !accessToken }, 200, buildClearAuthCookieHeader(secure));
     }
+    if (path.startsWith("/__h3/api/studio/runner/")) return await studio(request, env);
     if (!await isRequestAuthorized(request, env)) return errorResponse(401, "unauthorized", "请先输入访问口令");
 
     if (method === "POST" && path === "/__h3/api/chat-proxy") {
@@ -543,6 +548,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     const hasCustomBase = baseUrl !== defaultBaseUrl;
     const runtimeCard = hasCustomBase ? cookieCard : (cookieCard || envCard);
     activeSecret = runtimeCard;
+    if (path.startsWith("/__h3/api/studio/")) return await studio(request, env, baseUrl, runtimeCard);
     const requireCard = () => {
       if (!runtimeCard) throw new H3ApiError(503, "card_not_configured", "H3 服务尚未配置");
       return runtimeCard;

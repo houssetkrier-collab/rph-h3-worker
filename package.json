@@ -1,15 +1,19 @@
 {
   "name": "rph-h3-worker",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "deploy:dry": "wrangler deploy --dry-run",
+    "addon": "node scripts/sync-addon.mjs",
+    "dev": "node scripts/sync-addon.mjs && wrangler dev",
+    "deploy": "node scripts/sync-addon.mjs && wrangler deploy",
+    "deploy:dry": "node scripts/sync-addon.mjs && wrangler deploy --dry-run",
+    "runner": "node media-runner/runner.mjs",
+    "studio": "node scripts/local.mjs",
+    "test:studio": "node scripts/sync-addon.mjs && wrangler deploy --dry-run --outdir .wrangler/review && node tests/studio-runtime.mjs",
     "typecheck": "tsc --noEmit",
     "test:runtime": "wrangler deploy --dry-run --outdir .wrangler/review && node tests/runtime.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node scripts/sync-addon.mjs --check && node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260401.0",

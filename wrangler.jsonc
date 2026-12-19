@@ -20,4 +20,12 @@
   //     "bucket_name": "rph-h3-media"
   //   }
   // ]
+  // 长片功能还需以下 D1 绑定和 migrations/0001_studio.sql，参见 STUDIO.md
+  // ,"d1_databases": [
+  //   {
+  //     "binding": "STUDIO_DB",
+  //     "database_name": "rph-studio",
+  //     "database_id": "填写实际 D1 ID"
+  //   }
+  // ]
 }

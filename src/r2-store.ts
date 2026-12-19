@@ -258,7 +258,7 @@ async function putStreamToR2Multipart(
   }
 }
 
-async function putMediaResponseToR2(
+export async function putMediaResponseToR2(
   bucket: R2Bucket,
   key: string,
   response: Response,
@@ -538,6 +538,12 @@ export async function serveR2Media(
   if (await isJobDeletedFromR2(bucket, h3JobId)) {
     throw new H3ApiError(404, "job_deleted", "任务已删除");
   }
+  return servePrivateMedia(request, bucket, key, kind, download, String(h3JobId));
+}
+
+export async function servePrivateMedia(
+  request: Request, bucket: R2Bucket, key: string, kind: "video" | "poster", download: boolean, h3JobId: string,
+): Promise<Response | null> {
   const range = request.method === "GET" ? request.headers.get("Range") : null;
   const ifRange = request.headers.get("If-Range");
 

@@ -5,6 +5,9 @@ export interface Env {
   H3_CARD_CODE?: string;
   ACCESS_TOKEN?: string;
   H3_MEDIA?: R2Bucket;
+  STUDIO_DB?: D1Database;
+  STUDIO_SECRET?: string;
+  RUNNER_TOKEN?: string;
 }
 
 export type H3PresetFamily = "direct" | "recipe" | "upscale" | "motion" | "template";

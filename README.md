@@ -1,5 +1,13 @@
 # RP-Hub + H3 视频 Worker
 
+## v3.0 长片工作台
+
+新增「长片」页。支持第三方模型目录、GPT Image 与豆包 Seedream 5.5 参考图、最长五分钟的连续制作、样片确认、局部重拍，以及带可选字幕轨的 MP4 导出。原「创作」「成片」入口和旧归档保持可用。
+
+本机安装依赖后可双击 `start-studio.cmd` 或运行 `pnpm studio`。独立入口为 `/__h3/studio`。本机和云端都需要 FFmpeg 媒体进程，关网页后仍要保持它运行。详见 [v3 使用与部署说明](STUDIO.md)。
+
+维护前端请修改 `ui/` 再执行 `pnpm addon`。不要直接改生成的 `src/addon-script.ts`。
+
 [![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC%20BY--NC%204.0-red.svg)](LICENSE) ![NonCommercial](https://img.shields.io/badge/%E7%A6%81%E6%AD%A2%E5%95%86%E7%94%A8-NonCommercial%20Only-crimson)
 
 > [!IMPORTANT]
