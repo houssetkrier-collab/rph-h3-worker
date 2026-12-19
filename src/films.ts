@@ -428,12 +428,14 @@ function subtitles(p: Film) {
   let text = "",
     index = 0;
   for (const clip of p.clips) {
-    const cue = clip.caption.trim().match(/^(?:\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s?\]\s*)?([\s\S]+)$/);
-    if (!cue) continue;
-    const lower = Number(cue[1] || 0),
-      upper = Number(cue[2] || 6);
+    const raw = clip.caption.trim();
+    if (!raw) continue;
+    const timed = raw.match(/^\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s?\](?:\s*([\s\S]*))?$/);
+    const lower = timed ? Number(timed[1]) : 0,
+      upper = timed ? Number(timed[2]) : 6;
+    const body = timed ? (timed[3] ?? "") : raw;
     if (upper > clip.seconds || upper - lower < 0.05) fail("字幕时间需在本段范围内且结束晚于开始");
-    const line = cue[3]
+    const line = body
       .replace(/\s+/g, " ")
       .replace(/[<>]/g, (v) => (v === "<" ? "＜" : "＞"))
       .trim();
@@ -442,6 +444,14 @@ function subtitles(p: Film) {
         ++index + "\n" + stamp(clip.start + lower) + " --> " + stamp(clip.start + upper) + "\n" + line + "\n\n";
   }
   return text;
+}
+function frameRequired(p: Film, i: number) {
+  return Boolean(p.validate || (i + 1 < p.clips.length && p.inspect && !p.clips[i + 1].cut));
+}
+function needsFrame(p: Film, i: number) {
+  const take = selected(p.clips[i]);
+  if (!take || take.tail || take.skipFrame) return false;
+  return frameRequired(p, i) || i === 0;
 }
 function bindings(p: Film, i: number) {
   const clip = p.clips[i],
@@ -477,7 +487,7 @@ async function tick(c: Context) {
     await save(c, r, p, active, wait, false, !active);
     return json({ phase, id: r.id });
   }
-  async function media(task: "frame" | "export", files: string[], index: number) {
+  async function media(task: "frame" | "export", files: string[], index: number, optional = false) {
     hold(p, task, task === "frame" ? "正在提取第 " + (index + 1) + " 段的接拍帧" : "正在合成 MP4");
     await save(c, r, p, true, 0, true);
     return json({
@@ -486,6 +496,7 @@ async function tick(c: Context) {
       lease,
       files,
       index,
+      ...(task === "frame" && optional ? { optional: true } : {}),
       vertical: p.vertical,
       subtitles: index < 0 ? subtitles(p) : "",
       seconds: index < 0 ? p.clips.map((x) => x.seconds) : p.clips[index].seconds,
@@ -586,7 +597,6 @@ async function tick(c: Context) {
       const s = await unlock(c, r);
       const label = p.needs[0];
       const refs = p.images.length ? [await loadImage(c, r, p.images[0].key)] : [];
-      if (refs[0]?.size > 8 * MiB) fail("主参考图超过 8 MiB，请使用压缩图片");
       const key = await reserve(c, r, p, "images", -1);
       const photo = await generate(
         s.image!,
@@ -629,8 +639,12 @@ async function tick(c: Context) {
         6000,
       );
       const lines = result.split(/\r?\n/);
-      if (/^(接拍|切场)$/.test(lines[0].trim())) clip.cut = lines.shift()!.trim() === "切场" || clip.cut;
-      if (/^字幕[：:]/.test(lines[0])) clip.caption = lines.shift()!.slice(3).trim().slice(0, 300);
+      while (lines.length && !lines[0].trim()) lines.shift();
+      if (lines.length && /^(接拍|切场)$/.test(lines[0].trim()))
+        clip.cut = lines.shift()!.trim() === "切场" || clip.cut;
+      while (lines.length && !lines[0].trim()) lines.shift();
+      if (lines.length && /^字幕[：:]/.test(lines[0].trim()))
+        clip.caption = lines.shift()!.trim().slice(3).trim().slice(0, 300);
       const script = lines.join("\n").trim();
       if (!script) fail("本段没有分镜正文");
       clip.prompt = script;
@@ -640,6 +654,11 @@ async function tick(c: Context) {
       } catch {
         clip.caption = clip.caption.replace(/^\[[^\]]*\]\s*/, "");
       }
+      const badMention = [...clip.prompt.matchAll(/@图片(\d+)/g)].some(
+        (m) => +m[1] < 1 || +m[1] > p.images.length,
+      );
+      if (badMention)
+        return await done("review", "第 " + (i + 1) + " 段分镜引用了不存在的图片编号，请修改后继续", false);
       return await done("planning", "分镜 " + (i + 1) + "/" + total + " 已保存");
     }
     if (p.mode === "review" && !p.preview) {
@@ -651,7 +670,7 @@ async function tick(c: Context) {
         take = selected(clip);
       if (take) {
         if (clip.stale) return await done("review", "第 " + (i + 1) + " 段依赖旧尾帧，请选择保留或重拍", false);
-        if (!take.tail && !take.skipFrame) return await media("frame", [take.key], i);
+        if (needsFrame(p, i)) return await media("frame", [take.key], i, !frameRequired(p, i));
         if (p.validate && !take.checked && take.tail) {
           const s = await unlock(c, r),
             frames = [];
@@ -668,7 +687,11 @@ async function tick(c: Context) {
           );
           take.checked = true;
           settle(p, "done");
-          if (!p.report.startsWith("通过"))
+          const verdict = p.report
+            .trim()
+            .split(/\r?\n/, 1)[0]
+            .replace(/[*「」【】[\]`\s]/g, "");
+          if (!verdict.startsWith("通过"))
             return await done("review", "视觉检查建议复核第 " + (i + 1) + " 段", false);
           return await done("checked", "已复核第 " + (i + 1) + " 段");
         }
@@ -898,8 +921,18 @@ async function runnerApi(c: Context, request: Request, path: string) {
     return json({ ok: true });
   }
   if (p.phase === "frame" && op === "frame" && request.body) {
-    const index = p.clips.findIndex((x) => selected(x) && !selected(x).tail && !selected(x).skipFrame);
+    const index = p.clips.findIndex((_, i) => needsFrame(p, i));
     if (index < 0) fail("没有待提帧的片段");
+    if (request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
+      const b = await readBody(request);
+      if (b.skipped === true && !frameRequired(p, index)) {
+        selected(p.clips[index]).skipFrame = true;
+        hold(p, "queued", "第 " + (index + 1) + " 段无需接拍图，已跳过暗场封面");
+        await save(c, r, p, true);
+        return json({ ok: true });
+      }
+      fail("必须提供有效的接拍图");
+    }
     const data = await collectBlob(
       readChunks(request.body),
       3 * MiB,
@@ -924,11 +957,17 @@ async function runnerApi(c: Context, request: Request, path: string) {
     return json({ ok: true });
   }
   if (op === "part" && request.body) {
-    const number = Number(key),
-      length = Number(request.headers.get("Content-Length"));
-    if (!Number.isInteger(number) || number < 1 || number > 256 || !length || length > 8 * MiB)
-      fail("分片超出上限");
-    const part = await upload.uploadPart(number, request.body);
+    const number = Number(key);
+    if (!Number.isInteger(number) || number < 1 || number > 256) fail("分片超出上限");
+    const declared = Number(request.headers.get("Content-Length"));
+    if (declared > 8 * MiB) fail("分片超出上限", 413);
+    const data = await collectBlob(
+      readChunks(request.body),
+      8 * MiB,
+      () => new H3ApiError(413, "part_too_large", "分片超出上限"),
+    );
+    if (!data.size) fail("分片为空");
+    const part = await upload.uploadPart(number, await data.arrayBuffer());
     return json(part);
   }
   if (op === "finish") {

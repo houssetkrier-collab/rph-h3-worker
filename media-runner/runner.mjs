@@ -67,7 +67,7 @@ async function metadata(file) {
   if (!m || !wh || +wh[1] * +wh[2] > 16777216) throw Error("不支持的画面大小或无法读取时长");
   return { seconds: +m[1] * 3600 + +m[2] * 60 + +m[3], audio: /Stream .*Audio:/.test(s) };
 }
-export async function tail(file, seconds) {
+export async function tail(file, seconds, optional = false) {
   const meta = await metadata(file);
   if (Math.abs(meta.seconds - seconds) > 0.6) throw Error("片段时长异常，请检查或重拍");
   const opts = ["-ss", String(Math.max(0, meta.seconds - 1.2)), ...input(file), "-an"];
@@ -91,7 +91,10 @@ export async function tail(file, seconds) {
       best = i;
     }
   }
-  if (best < 0) throw Error("片尾为黑场或过曝，请检查片段并重拍或改为切场");
+  if (best < 0) {
+    if (optional) return null;
+    throw Error("片尾为黑场或过曝，请检查片段并重拍或改为切场");
+  }
   return ff([
     ...opts,
     "-vf",
@@ -307,9 +310,11 @@ export function createRunner(site, token, fetcher = fetch) {
         await pipeline(res.body, limiter, createWriteStream(file));
         files.push(file);
       }
-      if (task.task === "frame")
-        await api("frame", task, await tail(files[0], task.seconds), { "Content-Type": "image/jpeg" });
-      else {
+      if (task.task === "frame") {
+        const frame = await tail(files[0], task.seconds, task.optional === true);
+        if (frame) await api("frame", task, frame, { "Content-Type": "image/jpeg" });
+        else await api("frame", task, { skipped: true });
+      } else {
         const { master, frames } = await assemble(dir, files, task.seconds, task.vertical, task.subtitles);
         await upload(task, master, frames);
       }

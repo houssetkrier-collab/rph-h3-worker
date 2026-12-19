@@ -68,9 +68,9 @@ const mf = new Miniflare(
     bindings: { ACCESS_TOKEN: login, STUDIO_SECRET: secret, RUNNER_TOKEN: token },
   }),
 );
-let stopping = false;
+const stopper = new AbortController();
 process.once("SIGINT", () => {
-  stopping = true;
+  stopper.abort();
 });
 try {
   const base = (await mf.ready).origin;
@@ -104,14 +104,15 @@ try {
         "\n\n首次使用在创作页配置 H3。关网页可继续制作，请保持本窗口运行。\n按 Ctrl+C 停止领取新任务。项目保存在 " +
         dir,
     );
-    while (!stopping) {
+    while (!stopper.signal.aborted) {
       try {
         const job = await step();
         if (!job.idle) console.log(new Date().toLocaleTimeString(), job.phase || job.task || "同步");
-        await sleep(job.idle ? 5000 : 650);
+        await sleep(job.idle ? 5000 : 650, undefined, { signal: stopper.signal }).catch(() => {});
       } catch (e) {
+        if (stopper.signal.aborted) break;
         console.error("后台处理异常", e.message);
-        await sleep(10000);
+        await sleep(10000, undefined, { signal: stopper.signal }).catch(() => {});
       }
     }
   }

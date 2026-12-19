@@ -14,6 +14,12 @@ export function field(raw: unknown, max: number, label: string, optional = false
   if ((!text && !optional) || text.length > max || text.includes("\0")) fail(label + "缺失或过长");
   return text;
 }
+function sameSiteHost(target: URL, origin: string): boolean {
+  if (target.origin === origin) return true;
+  const host = target.hostname.toLowerCase().replace(/\.$/, "");
+  const siteHost = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
+  return Boolean(host && host === siteHost);
+}
 export function provider(value: unknown, origin: string, listing = false): Provider {
   const v = obj(value);
   const kind = v.kind;
@@ -21,14 +27,13 @@ export function provider(value: unknown, origin: string, listing = false): Provi
   const raw = field(v.url, 768, "接口地址");
   if (/[?#\\]/.test(raw)) fail("地址不能包含查询参数或片段");
   const u = assertSafeExternalImageUrl(raw);
-  if (u.origin === origin || u.hostname.replace(/\.$/, "") === new URL(origin).hostname)
-    fail("第三方接口不能指向本站");
+  if (sameSiteHost(u, origin)) fail("第三方接口不能指向本站");
   let root = u.pathname
     .replace(/\/+$/, "")
     .replace(/\/(?:chat\/completions|models|images\/(?:generations|edits))$/i, "");
-  if (!root && u.hostname === "ark.cn-beijing.volces.com") root = "/api/v3";
+  if (!root && /^ark\.[a-z0-9-]+\.volces\.com$/i.test(u.hostname)) root = "/api/v3";
   else if (
-    !/\/v\d+(?:beta)?$/i.test(root) &&
+    !/\/(?:v\d+(?:beta)?(?:\/openai)?|openai)$/i.test(root) &&
     !/\/(?:chat\/completions|models|images\/(?:generations|edits))\/?$/i.test(u.pathname)
   )
     root += "/v1";
@@ -37,6 +42,8 @@ export function provider(value: unknown, origin: string, listing = false): Provi
   return { kind, url: u.origin + root, key, model: listing ? "" : field(v.model, 200, "模型 ID") };
 }
 export function encode64(bytes: Uint8Array): string {
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof native === "function") return native.call(bytes);
   let s = "";
   for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return btoa(s);
@@ -44,11 +51,20 @@ export function encode64(bytes: Uint8Array): string {
 export function decode64(value: string, max: number): Uint8Array<ArrayBuffer> {
   if (value.length > Math.ceil(max / 3) * 4) fail("文件超过限制", 413);
   try {
-    const str = atob(value);
-    const out = new Uint8Array(str.length);
-    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i);
+    const native = (Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }).fromBase64;
+    const out =
+      typeof native === "function"
+        ? native(value)
+        : (() => {
+            const str = atob(value);
+            const buf = new Uint8Array(str.length);
+            for (let i = 0; i < str.length; i++) buf[i] = str.charCodeAt(i);
+            return buf;
+          })();
+    if (out.length > max) fail("文件超过限制", 413);
     return out;
-  } catch {
+  } catch (e) {
+    if (e instanceof H3ApiError) throw e;
     return fail("无效的图片或编码");
   }
 }
@@ -155,7 +171,8 @@ export async function chat(
   const v = obj(await jsonFrom(response, MiB));
   const choice = obj(Array.isArray(v.choices) ? v.choices[0] : null);
   const reply = obj(choice.message).content;
-  if (choice.finish_reason && choice.finish_reason !== "stop") fail("模型输出未完整结束，请核对后重试", 502);
+  if (choice.finish_reason && String(choice.finish_reason).toLowerCase() !== "stop")
+    fail("模型输出未完整结束，请核对后重试", 502);
   if (typeof reply !== "string" || !reply.trim() || reply.length > limit || (p.key && reply.includes(p.key)))
     fail("分镜内容缺失或超长", 502);
   return reply.trim();
@@ -168,8 +185,8 @@ export async function generate(
   origin: string,
 ): Promise<Blob> {
   if (p.kind === "chat") fail("请选择图片协议");
-  if (refs.length > 4 || refs.reduce((sum, img) => sum + img.size, 0) > 8 * MiB)
-    fail("编辑最多 4 张输入图，合计不超过 8 MiB");
+  if (refs.length > 4 || refs.reduce((sum, img) => sum + img.size, 0) > 12 * MiB)
+    fail("编辑最多 4 张输入图，合计不超过 12 MiB");
   let response: Response;
   if (p.kind === "seedream") {
     const images = [];
@@ -200,12 +217,12 @@ export async function generate(
   const entry = obj(Array.isArray(entries) ? entries[0] : null);
   if (typeof entry.b64_json === "string") return picture(decode64(entry.b64_json, 12 * MiB));
   if (typeof entry.url === "string") {
-    if (/^data:image\/(?:png|webp|jpeg);base64,/.test(entry.url))
+    if (/^data:image\/(?:png|webp|jpe?g);base64,/i.test(entry.url))
       return picture(decode64(entry.url.slice(entry.url.indexOf(",") + 1), 12 * MiB));
     let raw = entry.url;
     for (let i = 0; i < 4; i++) {
       const target = assertSafeExternalImageUrl(raw);
-      if (target.origin === origin) fail("拒绝回源到本站");
+      if (sameSiteHost(target, origin)) fail("拒绝回源到本站");
       const res = await fetch(target.href, { redirect: "manual", signal: AbortSignal.timeout(35000) });
       if (res.ok) return readImage(res);
       await res.body?.cancel();

@@ -143,7 +143,7 @@ async function externalImage(rawUrl: string, siteOrigin = ""): Promise<{ file: B
   const signal = AbortSignal.timeout(20_000);
   let url = assertSafeExternalImageUrl(rawUrl);
   for (let hop = 0; hop <= 4; hop++) {
-    if (siteOrigin && url.origin === siteOrigin) {
+    if (siteOrigin && (url.origin === siteOrigin || url.hostname.toLowerCase().replace(/\.$/, "") === new URL(siteOrigin).hostname.toLowerCase().replace(/\.$/, ""))) {
       throw new H3ApiError(400, "unsafe_host", "站内参考图请直接上传");
     }
     const response = await fetch(url, { redirect: "manual", signal }).catch(() => { throw unavailable(); });

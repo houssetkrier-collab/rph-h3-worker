@@ -1526,6 +1526,7 @@
       pendingUpscales.clear();
       renderConnBox();
       renderComposer();
+      setFilmPresets();
       renderLibrary();
       if (status.cardConfigured) void prepareWorkspace();
       showNotice(status.cardConfigured ? "已清除本地配置，当前使用服务端默认配置。" : "已清除本地接口与卡密配置。");
@@ -1567,6 +1568,8 @@
       stopStudioWatch();
       film("chat-key").value=film("img-key").value="";
       film("project").replaceChildren();
+      film("drawn").replaceChildren();
+      if (drawingUrl) { URL.revokeObjectURL(drawingUrl); drawingUrl = ""; }
       currentProject="";
       dismissToast();
       videoObserver.disconnect();

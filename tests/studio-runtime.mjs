@@ -60,11 +60,11 @@ const mf = new Miniflare(
         if (pathname.endsWith("/chat/completions")) {
           const b = await req.json();
           const text = b.messages[0].content.includes("审查")
-            ? "通过"
+            ? "**通过**\n人物一致"
             : b.messages[0].content.includes("第一行")
-              ? "接拍\n字幕：雨夜\n[0-15s] 银色录音机\n环境声场：雨\n背景配乐：无"
+              ? "接拍\n\n字幕：[1-5s] 雨夜\n[0-15s] 银色录音机\n环境声场：雨\n背景配乐：无"
               : "大纲";
-          return Reply.json({ choices: [{ message: { content: text }, finish_reason: "stop" }] });
+          return Reply.json({ choices: [{ message: { content: text }, finish_reason: "STOP" }] });
         }
       }
       assert.equal(hostname, "h3.invalid");
@@ -102,7 +102,8 @@ const mf = new Miniflare(
       const [, id, op] = pathname.match(/jobs\/([^/]+)(?:\/(\w+))?$/) || [];
       const job = calls.get(id);
       if (op === "video") {
-        const file = files.get(job.seconds + "-" + (Number(id) % 2));
+        const key = job.prompt.includes("暗场结尾") ? "dark" : job.seconds + "-" + (Number(id) % 2);
+        const file = files.get(key);
         return new Reply(file, { headers: { "Content-Type": "video/mp4", "Content-Length": String(file.length) } });
       }
       if (job) return Reply.json({ job });
@@ -305,6 +306,38 @@ try {
   assert.equal((await drain(lost.id)).phase, "done");
   assert.equal(calls.size, before + 1);
   console.log("不明提交已冻结，手动关联恢复无重复生成");
+  // Dark fade-to-black clip when continuity=false and validate=false must not halt auto assembly.
+  const darkFile = join(dir, "dark.mp4");
+  execFileSync(
+    process.env.FFMPEG_PATH || "ffmpeg",
+    [
+      "-nostdin",
+      "-y",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=black:s=320x180:r=24:d=15",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      darkFile,
+    ],
+    { windowsHide: true },
+  );
+  files.set("dark", await readFile(darkFile));
+  const darkFilm = payload(15, 1, {
+    continuity: false,
+    segments: [{ prompt: "暗场结尾测试", caption: "[1-5s]" }],
+  });
+  await api("projects", darkFilm, 202);
+  const darkResult = await drain(darkFilm.id);
+  assert.equal(darkResult.phase, "done", darkResult.message);
+  assert.equal(darkResult.subtitles, "");
+  await api("projects/" + darkFilm.id + "/action", { action: "delete", revision: darkResult.revision });
+  console.log("暗场非接拍片段自动跳过封面并合片通过，空时间戳字幕无残字");
 } finally {
   await mf.dispose();
   if (resolve(dir).startsWith(join(resolve(tmpdir()), "rph-v3-tests-")))

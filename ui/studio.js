@@ -54,9 +54,17 @@ function bindCatalog(box, url, key, model, kind) {
   search.setAttribute("aria-label", "搜索模型");
   const list = element("select");
   list.setAttribute("aria-label", "可见模型");
+  const hostOfUrl = (raw) => {
+    try {
+      return new URL(raw).host.toLowerCase();
+    } catch {
+      return "";
+    }
+  };
   let items = [],
     seq = 0,
     root = url.value.trim(),
+    rootHost = hostOfUrl(root),
     loaded = 0;
   function render() {
     const query = search.value.trim().toLowerCase();
@@ -106,13 +114,19 @@ function bindCatalog(box, url, key, model, kind) {
     "soft",
   );
   function addressChanged() {
-    if (url.value.trim() === root) return;
-    if (root && key.value) {
+    const next = url.value.trim();
+    if (next === root) return;
+    const nextHost = hostOfUrl(next);
+    let cleared = false;
+    if (rootHost && nextHost !== rootHost && key.value) {
       key.value = "";
+      cleared = true;
       if (url === customAiUrl) saveCustomAi();
     }
-    root = url.value.trim();
+    root = next;
+    if (nextHost || !next) rootHost = nextHost;
     reset();
+    if (cleared) hint.textContent = "接口地址已变更，已清空密钥，请重新填写。";
   }
   url.addEventListener("input", addressChanged);
   url.addEventListener("change", addressChanged);
@@ -128,6 +142,7 @@ function bindCatalog(box, url, key, model, kind) {
   render();
   return () => {
     root = url.value.trim();
+    rootHost = hostOfUrl(root);
     reset();
   };
 }
@@ -326,16 +341,29 @@ async function drawFilmPhoto() {
     src = studioRefs();
   if (!p.url || !p.model || !text) throw Error("请先在「分镜与图片模型」填写图片地址、模型及图片描述。");
   if (references.length >= referenceLimit()) throw Error("当前预设没有剩余图片位。");
+  let host = "";
+  try {
+    host = new URL(p.url).host;
+  } catch {
+    throw Error("图片接口地址无效，请填写完整的 HTTPS 地址。");
+  }
   if (
     !window.confirm(
       "将向 " +
-        new URL(p.url).host +
+        host +
         " 提交一次" +
         (src.length ? src.length + " 张参考图编辑" : "文生图") +
         "，可能计费。继续？",
     )
   )
     return;
+  const [filmPresetName] = JSON.parse(film("preset").value || "[null,30]");
+  const targetPreset = presetChoices.find((x) => x.name === filmPresetName) || selectedPreset();
+  const vertical = targetPreset
+    ? targetPreset.width && targetPreset.height
+      ? targetPreset.width < targetPreset.height
+      : targetPreset.name.includes("portrait")
+    : false;
   const session = composerSession;
   studioNotice("正在生成单张参考图，请勿重复提交。");
   const response = await fetch("/__h3/api/studio/image", {
@@ -346,12 +374,25 @@ async function drawFilmPhoto() {
       ...p,
       prompt: text,
       refs: await photoInputs(src),
-      vertical: presetAspect(selectedPreset()).startsWith("竖"),
+      vertical,
     }),
   });
-  if (!response.ok)
-    throw Error((await response.json().catch(() => ({}))).error?.message || "图片请求失败，请核对上游状态");
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    if (response.status === 401 && status) {
+      status.authRequired = true;
+      status.authenticated = false;
+      if (typeof stopPolling === "function") stopPolling();
+      else {
+        clearTimeout(pollTimer);
+        pollController?.abort();
+      }
+      showAccess();
+    }
+    throw Error(err.error?.message || "图片请求失败，请核对上游状态");
+  }
   const file = await readBoundedBlob(response, 12 * 1024 * 1024, "图片超过 12 MiB");
+  if (!status?.authenticated || !dialog.open) return;
   const link = URL.createObjectURL(file);
   if (drawingUrl) URL.revokeObjectURL(drawingUrl);
   drawingUrl = link;
@@ -555,9 +596,17 @@ function renderFilm(p) {
       if (p.used < 100)
         actions.append(
           filmButton("追加上限", () => {
-            const count = Number(window.prompt("追加多少次请求？本项目最多 100 次。", "1"));
-            if (!count) return;
-            const budget = p.budget ? Number(window.prompt("追加多少预算？", "0")) : 0;
+            const rawCount = window.prompt("追加多少次请求？本项目最多 100 次。", "1");
+            if (rawCount === null) return;
+            const count = Number(rawCount);
+            if (!Number.isInteger(count) || count < 1) throw Error("请输入正整数次追加量。");
+            let budget = 0;
+            if (p.budget) {
+              const rawBudget = window.prompt("追加多少预算？", "0");
+              if (rawBudget === null) return;
+              budget = Number(rawBudget);
+              if (!Number.isFinite(budget) || budget < 0) throw Error("追加预算无效。");
+            }
             return act("extend", { count, budget });
           }),
         );
@@ -760,7 +809,7 @@ async function refreshStudio(quiet = false) {
     if (!live() || p.id !== currentProject) return;
     if (!quiet || projectView?.revision !== p.revision || p.control !== projectView?.control) renderFilm(p);
     projectView = p;
-    if (!p.active && quiet)
+    if (!p.active && quiet && film("list").selectedOptions[0])
       film("list").selectedOptions[0].textContent = p.title + (p.phase === "done" ? " · 已完成" : " · 待处理");
   } catch (e) {
     if (live()) studioNotice(e.message, true);
@@ -841,9 +890,18 @@ function initStudio() {
   });
   film("parts").onclick = run(() => {
     const a = filmPlan();
-    const text = scriptParts.flatMap((part, i) =>
-      a.seconds === 15 || (a.shortPreset && i >= 4 && i < 8) ? splitSubParts(part.text) : [part.text],
-    );
+    const text = [];
+    for (const [i, part] of scriptParts.entries()) {
+      const needSplit = a.seconds === 15 || (a.shortPreset && i >= 4 && i < 8);
+      if (needSplit) {
+        const halves = splitSubParts(part.text);
+        if (halves.length !== 2)
+          throw Error("第 " + (i + 1) + " 部分未包含两个完整半段。15 秒模式要求每个分部拆成两半，中文整段可选择 30 秒。");
+        text.push(...halves);
+      } else {
+        text.push(part.text);
+      }
+    }
     if (!text.length || text.length !== a.count)
       throw Error("分部数量不匹配。15 秒模式要求每个分部有两个完整半段，中文整段可选择 30 秒。");
     film("scripts").value = text.join("\n===\n");

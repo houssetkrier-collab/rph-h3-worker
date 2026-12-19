@@ -28,7 +28,7 @@
 
 ## Cloudflare 部署
 
-这里是可选的云端模式。单文件 Worker 自身不能执行 FFmpeg。完整部署需要一台持续运行媒体进程的电脑或服务器，可以是本机。媒体进程主动访问站点 HTTPS 接口，无需开放入站端口。
+这里是可选的云端模式。单文件 Worker 自身不能执行 FFmpeg。完整部署需要一台持续运行媒体进程的电脑或服务器，可以是本机。媒体进程主动访问站点 HTTPS 接口，无需开放入站端口。使用高分辨率 `b64_json` 生图或大体积长片转发时，建议使用 Cloudflare Workers Paid 套餐以避免免费版 10 ms CPU 上限导致请求中断。
 
 1. 安装依赖和登录 Wrangler。用 `pnpm exec wrangler d1 create rph-studio` 创建数据库，用 `pnpm exec wrangler r2 bucket create rph-h3-media` 创建私有桶。已有桶可复用。
 2. 在 `wrangler.jsonc` 启用 `STUDIO_DB` 与 `H3_MEDIA` 绑定，填入实际 D1 ID 和桶名。执行 `pnpm exec wrangler d1 migrations apply rph-studio --remote` 安装表。

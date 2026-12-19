@@ -10,6 +10,7 @@ import {
 } from "../src/auth.ts";
 import { H3_UPLOAD_MAX_BYTES } from "../src/h3-client.ts";
 import worker from "../src/index.ts";
+import { decode64, encode64, provider } from "../src/providers.ts";
 import { buildUpstreamUrl, isMainHtmlPath, rewriteUpstreamLocation } from "../src/proxy.ts";
 import { parseSingleByteRange, r2MetaKey, r2PosterKey, r2VideoKey, serveR2Media } from "../src/r2-store.ts";
 
@@ -1843,4 +1844,55 @@ test("five minute Chinese screenplay compiles ten parts and restores draft after
   $("dialog").close();window.RPH_H3_OPEN("compose");await settleAddon();
   assert.equal($("#opt-total-duration").value,"300");
   assert.equal(ui.querySelectorAll("#parts-list .part-card").length,10);
+});
+
+test("provider normalizes regional Ark, preserves /openai paths, blocks trailing-dot self-origin, and round-trips base64", () => {
+  assert.equal(provider({ kind: "seedream", url: "https://ark.cn-shanghai.volces.com" }, origin, true).url, "https://ark.cn-shanghai.volces.com/api/v3");
+  assert.equal(provider({ kind: "chat", url: "https://generativelanguage.googleapis.com/v1beta/openai" }, origin, true).url, "https://generativelanguage.googleapis.com/v1beta/openai");
+  assert.throws(() => provider({ kind: "chat", url: "https://worker.example./v1" }, origin, true), /本站/);
+  const sample = new Uint8Array([0, 1, 2, 127, 128, 255]);
+  assert.deepEqual(decode64(encode64(sample), 16), sample);
+});
+
+test("studio keeps key while typing URL from scratch, clears on host switch, uses studio preset orientation and locks on 401", async (t) => {
+  let imageStatus = 401;
+  let capturedBody = null;
+  const { window, $ } = await openAddon(t, {
+    fetchChat: async (url, init) => {
+      if (url.endsWith("/studio/image")) {
+        capturedBody = JSON.parse(init.body);
+        return Response.json({ error: { message: "未登录" } }, { status: imageStatus });
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  $("#studio-tab").click();
+  await settleAddon();
+  // Typing URL into an empty field after filling key should not wipe the key mid-typing.
+  $("#film-chat-key").value = "keep-while-typing";
+  for (const partial of ["h", "ht", "https://api.example/v1"]) {
+    $("#film-chat-url").value = partial;
+    $("#film-chat-url").dispatchEvent(new window.Event("input", { bubbles: true }));
+  }
+  assert.equal($("#film-chat-key").value, "keep-while-typing");
+  // Switching to a different host clears the key and informs the user.
+  $("#film-chat-url").value = "https://other.example/v1";
+  $("#film-chat-url").dispatchEvent(new window.Event("input", { bubbles: true }));
+  assert.equal($("#film-chat-key").value, "");
+  assert.match($("#film-chat-catalog .hint").textContent, /已清空密钥/);
+  // drawFilmPhoto checks URL format before confirm, uses studio preset orientation, and locks on 401.
+  $("#film-img-url").value = "not-a-url";
+  $("#film-img-model").value = "gpt-image-1";
+  $("#film-photo-prompt").value = "测试画面";
+  $("#film-draw").click();
+  await settleAddon();
+  assert.match($("#film-status").textContent, /图片接口地址无效/);
+  $("#film-img-url").value = "https://img.example/v1";
+  $("#film-preset").value = JSON.stringify([landscape.name, 30]);
+  $("#film-preset").dispatchEvent(new window.Event("input", { bubbles: true }));
+  window.confirm = () => true;
+  $("#film-draw").click();
+  await settleAddon();
+  assert.equal(capturedBody.vertical, false);
+  assert.equal($("#unlock").hidden, false);
 });
