@@ -1,5 +1,10 @@
 import { collectBlob, readChunks } from "./body.ts";
-import type { H3CreateJobPayload, H3PresetFamily, H3PresetInfo, H3UpstreamJob } from "./types.ts";
+import type { H3CreateJobPayload, H3JobId, H3PresetFamily, H3PresetInfo, H3UpstreamJob } from "./types.ts";
+
+export function isH3JobId(value: unknown): value is H3JobId {
+  return typeof value === "number" ? Number.isSafeInteger(value) && value > 0
+    : typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
 
 export function isMediaType(kind: "video" | "poster", raw?: string | null): boolean {
   const type = raw?.split(";")[0].trim().toLowerCase() ?? "";
@@ -256,8 +261,6 @@ export function normalizeH3Presets(rawList: Array<Record<string, unknown>>): H3P
     });
   }
 
-  if (items.length === 0) return H3_DEFAULT_PRESETS;
-
   // Deduplicate preferred alias pairs (standard/easy_15, plus_30/dmad_30) and sort preferred first
   const seenSlots = new Set<number>();
   const preferredList: Array<{ order: number; item: H3PresetInfo }> = [];
@@ -309,7 +312,7 @@ export async function fetchH3Presets(
 ): Promise<{ presets: H3PresetInfo[]; source: "live" | "fallback" }> {
   const normalizedBase = normalizeH3BaseUrl(baseUrl);
   const key = await presetCacheKey(normalizedBase, cardCode);
-  if (!bypassCache) {
+  if (!bypassCache && !strict) {
     const hit = presetCache.get(key);
     if (hit && hit.until > Date.now()) return hit.value;
   }
@@ -322,10 +325,14 @@ export async function fetchH3Presets(
   if (strict && (!data || typeof data !== "object" || !Array.isArray(data.presets))) {
     throw new H3ApiError(400, "invalid_base_url", "该地址未返回有效的 H3 预设列表，请核对接口地址");
   }
-  const rawList = Array.isArray(data.presets) ? data.presets : [];
+  const rawList = Array.isArray(data?.presets) ? data.presets : [];
+  const presets = normalizeH3Presets(rawList);
+  if (strict && !presets.some((item) => item.available && item.inputKind === "text")) {
+    throw new H3ApiError(400, "no_available_presets", "接口未返回可用的视频生成预设，请检查 H3 地址、卡密权限或服务状态。");
+  }
   const result: { presets: H3PresetInfo[]; source: "live" | "fallback" } = rawList.length === 0
     ? { presets: H3_DEFAULT_PRESETS, source: "fallback" }
-    : { presets: normalizeH3Presets(rawList), source: "live" };
+    : { presets, source: "live" };
   for (const [k, entry] of presetCache) {
     if (entry.until <= Date.now()) presetCache.delete(k);
   }
@@ -532,9 +539,9 @@ export async function createH3Job(
   return { job: normalizeJob(data.job), replayed: data.replayed === true };
 }
 
-function normalizeJob(job: H3UpstreamJob, expectedId?: number): H3UpstreamJob {
-  if (!job || !Number.isSafeInteger(job.id) || job.id <= 0 ||
-      (expectedId !== undefined && job.id !== expectedId) ||
+function normalizeJob(job: H3UpstreamJob, expectedId?: H3JobId): H3UpstreamJob {
+  if (!job || !isH3JobId(job.id) ||
+      (expectedId !== undefined && String(job.id) !== String(expectedId)) ||
       !["pending", "running", "done", "failed", "cancelled"].includes(job.status)) {
     throw new H3ApiError(502, "h3_invalid_job", "H3 返回的任务数据无效");
   }
@@ -565,7 +572,7 @@ function normalizeJob(job: H3UpstreamJob, expectedId?: number): H3UpstreamJob {
 export async function getH3Job(
   baseUrl: string,
   cardCode: string,
-  h3JobId: number,
+  h3JobId: H3JobId,
 ): Promise<H3UpstreamJob> {
   const response = await fetch(apiUrl(baseUrl, `/jobs/${h3JobId}`), {
     headers: authHeaders(cardCode),
@@ -579,7 +586,7 @@ export async function getH3Job(
 export async function cancelH3Job(
   baseUrl: string,
   cardCode: string,
-  h3JobId: number,
+  h3JobId: H3JobId,
 ): Promise<H3UpstreamJob> {
   const response = await fetch(apiUrl(baseUrl, `/jobs/${h3JobId}/cancel`), {
     method: "POST",
@@ -591,7 +598,7 @@ export async function cancelH3Job(
   return normalizeJob(data.job, h3JobId);
 }
 
-export async function deleteH3Job(baseUrl: string, cardCode: string, h3JobId: number): Promise<void> {
+export async function deleteH3Job(baseUrl: string, cardCode: string, h3JobId: H3JobId): Promise<void> {
   const response = await fetch(apiUrl(baseUrl, `/jobs/${h3JobId}`), {
     method: "DELETE",
     headers: authHeaders(cardCode),
@@ -611,7 +618,7 @@ export async function deleteH3Job(baseUrl: string, cardCode: string, h3JobId: nu
 export async function fetchH3Media(
   baseUrl: string,
   cardCode: string,
-  h3JobId: number,
+  h3JobId: H3JobId,
   kind: "video" | "poster",
   download = false,
   rangeHeader?: string | null,

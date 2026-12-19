@@ -25,8 +25,11 @@ export interface H3PresetInfo {
   description: string;
 }
 
+// Keep legacy numeric IDs on the wire. Opaque IDs (including leading zeroes) must round-trip verbatim.
+export type H3JobId = number | string;
+
 export interface H3UpstreamJob {
-  id: number;
+  id: H3JobId;
   status: "pending" | "running" | "done" | "failed" | "cancelled";
   preset: string;
   workflow_id: string;
@@ -89,7 +92,7 @@ export interface StoredJobInput {
 }
 
 export interface StoredJobMeta {
-  h3JobId: number;
+  h3JobId: H3JobId;
   preset: string;
   workflowId?: string;
   prompt: string;
@@ -109,11 +112,11 @@ export interface StoredJobMeta {
 }
 
 export interface LibraryPage {
-  items: StoredJobMeta[];
+  items: Array<StoredJobMeta & { archivedAt: number }>;
   totalCount: number;
   totalVideoBytes: number;
   totalsTruncated: boolean;
   characters: string[];
   hasMore: boolean;
-  nextCursor: number | null;
+  nextCursor: string | null;
 }

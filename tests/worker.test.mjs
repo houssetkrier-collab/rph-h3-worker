@@ -186,9 +186,9 @@ async function seedBucket(bucket) {
   return meta;
 }
 
-test("the addon is valid classic JavaScript v2.1 without floating trigger", () => {
+test("the addon is valid classic JavaScript v2.2 without floating trigger", () => {
   assert.doesNotThrow(() => new Function(ADDON_JS));
-  assert.equal(ADDON_VERSION, "2.1.0");
+  assert.equal(ADDON_VERSION, "2.2.0");
   assert.match(ADDON_JS, /rph-h3-addon-root/);
   assert.doesNotMatch(ADDON_JS, /class="trigger"/);
 });
@@ -415,6 +415,185 @@ test("compilation reports settings, authorization errors, and can stop or time o
   assert.equal($("#compile").textContent, "✨ AI 生成分镜");
 });
 
+test("interrupted streams and abnormal completions keep the previous storyboard", async (t) => {
+  const delta = (text, finish_reason) => "data: " + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason }] }) + "\r\n\r\n";
+  const stream = (body) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  const partial = delta("半截镜头");
+  const responses = [
+    stream(partial),
+    stream(partial + 'data: {"choices":['),
+    stream(partial + 'event: error\ndata: {"message":"模型离线"}\n\n'),
+    stream(delta("半截镜头", "content_filter") + "data: [DONE]\n\n"),
+    Response.json({ choices: [{ message: { content: "错误的草稿" }, finish_reason: "tool_calls" }] }),
+    stream(delta("", "length")),
+    stream(delta("雨中的", null) + delta("石桥。", "stop")),
+    stream(delta("桥头的灯笼。") + "data: [DONE]"),
+    stream(delta("桥上的行人", "length")),
+  ];
+  const { $, window } = await openAddon(t, {
+    setup(win) { win.TextDecoder = TextDecoder; },
+    fetchChat: () => responses.shift(),
+  });
+  const original = "桥下有水声。";
+  const compile = async () => {
+    $("#prompt").value = original;
+    $("#prompt").dispatchEvent(new window.Event("input"));
+    $("#compile").click();
+    await settleAddon();
+  };
+  for (const reason of [/中断/, /片段/, /模型离线/, /content_filter/, /tool_calls/, /未返回可用/]) {
+    await compile();
+    assert.equal($("#prompt").value, original);
+    assert.match($("#notice").textContent, reason);
+  }
+  await compile();
+  assert.equal($("#prompt").value, "雨中的石桥。");
+  await compile();
+  assert.equal($("#prompt").value, "桥头的灯笼。");
+  await compile();
+  assert.equal($("#prompt").value, "桥上的行人");
+  assert.equal($("#refine-continue").hidden, false);
+});
+
+test("Chinese storyboards keep their protocol during continuation, preview and refinement", async (t) => {
+  const draft = "[0-4s] 镜头向前推，雨落在桥面。";
+  const complete = draft + "\n[4-9s] 灯笼摇晃。\n[9-15s] 行人走远。\n环境声场：雨声\n背景配乐：无";
+  const responses = [
+    Response.json({ choices: [{ message: { content: draft }, finish_reason: "length" }] }),
+    chatReply(complete),
+    chatReply("subject_definitions: a bridge"),
+    chatReply(complete.replace("行人走远", "行人停步")),
+  ];
+  const { $, window, calls } = await openAddon(t, { fetchChat: () => responses.shift() });
+  const click = async (selector) => { $(selector).click(); await settleAddon(); };
+  $("#opt-protocol").value = "cn";
+  $("#opt-protocol").dispatchEvent(new window.Event("change"));
+  $("#prompt").value = "雨夜过桥。";
+  await click("#compile");
+  assert.equal($("#prompt").value, draft);
+  await click("#refine-continue");
+  assert.match(JSON.parse(calls.filter((c) => c.url === chatEndpoint).at(-1).init.body).messages[0].content, /简体中文分镜/);
+  assert.equal($("#prompt").value, complete);
+  assert.equal($("#timeline-preview").hidden, false);
+  assert.match($("#timeline-content").textContent, /行人走远/);
+  assert.doesNotMatch($("#lint-bar").textContent, /subject_definitions|overall_soundscape/);
+  await click("#refine-camera");
+  assert.equal($("#prompt").value, complete);
+  await click("#refine-camera");
+  assert.match($("#prompt").value, /行人停步/);
+});
+
+test("Chinese 30-second parts preserve the final shot and check each local timeline", async (t) => {
+  const first = "[0-15s] 撑伞出门。\n[15-30s] 伞沿停在红灯下。\n环境声场：雨声\n背景配乐：无";
+  const second = "【0至15秒】绿灯亮起。\n[15.0–30s] 收伞上车。\n环境声场：车门声\n背景配乐：无";
+  const replies = [first, second];
+  const { $, ui, window, calls } = await openAddon(t, { fetchChat: () => chatReply(replies.shift()) });
+  for (const [control, value] of [["#opt-protocol", "cn"], ["#opt-total-duration", "60"], ["#opt-dialogue", "silent"]]) {
+    $(control).value = value;
+    $(control).dispatchEvent(new window.Event("change"));
+  }
+  $("#prompt").value = "撑伞过街去坐车";
+  $("#compile").click();
+  await settleAddon();
+  const bodies = calls.filter((call) => call.url === chatEndpoint).map((call) => JSON.parse(call.init.body));
+  assert.equal(bodies.length, 2);
+  assert.match(bodies[1].messages[0].content, /纯氛围无对白/);
+  assert.doesNotMatch(bodies[1].messages[0].content, /Speaker mapping/);
+  assert.match(bodies[1].messages[1].content, /伞沿停在红灯下/);
+  assert.doesNotMatch(bodies[1].messages[1].content, /subject_definitions:|retention_analysis:/);
+  assert.equal(ui.querySelectorAll("#parts-list .part-card").length, 2);
+  assert.doesNotMatch($("#lint-bar").textContent, /分隔|最后一镜/);
+  $("#parts-list .part-card:last-child button").click();
+  assert.match($("#timeline-content").textContent, /绿灯亮起/);
+  assert.doesNotMatch($("#lint-bar").textContent, /空档|重叠|最后一镜/);
+  $("#prompt").value = "[0-5s] 出门\n[6-4s] 走近";
+  $("#prompt").dispatchEvent(new window.Event("input"));
+  assert.match($("#lint-bar").textContent, /空档或重叠/);
+  assert.match($("#lint-bar").textContent, /结束时间应晚于/);
+  assert.match($("#lint-bar").textContent, /最后一镜应在 30 秒/);
+  assert.match($("#lint-bar").textContent, /缺少环境声场/);
+});
+
+test("a recipe can be undone without replacing the current script part", async (t) => {
+  const story = "[0-10s] 小船靠岸。\n[10-30s] 村落亮起灯火。\n环境声场：潮声\n背景配乐：无";
+  const { $, window } = await openAddon(t, { fetchChat: () => chatReply(story) });
+  $("#opt-protocol").value = "cn";
+  $("#opt-total-duration").value = "30";
+  $("#prompt").value = "小船靠岸";
+  $("#compile").click();
+  await settleAddon();
+  assert.match($("#parts-list .part-preview").textContent, /小船靠岸/);
+  $('[data-recipe-fill="official-base-t2va-starter"]').click();
+  assert.notEqual($("#prompt").value, story);
+  assert.match($("#parts-list .part-preview").textContent, /小船靠岸/);
+  assert.equal($("#undo-compile").hidden, false);
+  $("#undo-compile").click();
+  assert.equal($("#prompt").value, story);
+  assert.equal($("#opt-protocol").value, "cn");
+  $("#prompt").value = story.replace("小船", "木舟");
+  $("#prompt").dispatchEvent(new window.Event("input"));
+  assert.match($("#parts-list .part-preview").textContent, /木舟靠岸/);
+});
+
+test("empty job and library prompts never erase the submitted prompt from the task card", async (t) => {
+  const original = "长街尽头有一盏灯。";
+  const job = { id: "new_01", status: "done", prompt: "", has_video: true };
+  const { $, window } = await openAddon(t, {
+    setup(win) {
+      const fetch = win.fetch;
+      win.HTMLMediaElement.prototype.pause = () => {};
+      win.fetch = (url, init = {}) => {
+        const path = new URL(url, origin).pathname;
+        if (path === api + "/jobs" || path === api + "/jobs/" + job.id) return Response.json({ job });
+        if (path === api + "/library") return Response.json({ items: [{ h3JobId: job.id, prompt: "" }] });
+        return fetch(url, init);
+      };
+    },
+  });
+  $("#prompt").value = original;
+  $("#generate").click();
+  await settleAddon();
+  assert.equal($("#jobs .job-prompt")?.textContent, original);
+  assert.equal(JSON.parse(window.localStorage.getItem("rph-h3-jobs-v2"))[0].prompt, original);
+});
+
+test("mixed job history merges archived IDs, keeps chronological order and batch-selects exact keys", async (t) => {
+  const key = "rph-h3-jobs-v2";
+  const old = { status: "done", hasVideo: true, persisted: true, preset: portrait.name, prompt: "旧任务", createdAt: "2026-10-01" };
+  const history = [{ ...old, id: 42 }, { ...old, id: "42" }, { ...old, id: "z-x", createdAt: "2026-10-02" }];
+  let items = [{ ...old, h3JobId: "42" }, { ...old, h3JobId: "0042", createdAt: "2026-10-03" }];
+  let selected;
+  const { $, ui } = await openAddon(t, {
+    setup(win) {
+      win.localStorage.setItem(key, JSON.stringify(history));
+      win.HTMLMediaElement.prototype.pause = () => {};
+      win.confirm = () => true;
+      const fetch = win.fetch;
+      win.fetch = (url, init = {}) => {
+        const path = new URL(url, origin).pathname;
+        if (path === api + "/library") return Response.json({ r2Enabled: true, items });
+        if (path === api + "/jobs/batch-delete") {
+          selected = JSON.parse(init.body).ids;
+          items = [];
+          return Response.json({ deleted: selected, failed: [] });
+        }
+        return fetch(url, init);
+      };
+    },
+  });
+  $("#library-tab").click();
+  await settleAddon();
+  const ids = () => Array.from(ui.querySelectorAll("#jobs .job"), (node) => node.dataset.jobId);
+  assert.deepEqual(ids(), ["0042", "z-x", "42"]);
+  assert.match($('#jobs [data-job-id="0042"] a[download]').href, /media\/0042\?/);
+  $("#lib-batch-toggle").click();
+  $("#lib-batch-all").click();
+  $("#lib-batch-delete").click();
+  await settleAddon();
+  assert.deepEqual(selected, ["0042", "z-x", "42"]);
+  assert.deepEqual(ids(), []);
+});
+
 test("constant-time equality compares equal and different UTF-8 values of any length", async () => {
   assert.equal(await constantTimeEqual("口令", "口令"), true);
   assert.equal(await constantTimeEqual("密码", "口令"), false);
@@ -615,7 +794,7 @@ test("Worker public routes, auth cookie, protected routes, logout and R2 media",
   });
   assert.equal((await run(api + "/library", { headers: { Cookie: cookie + "wrong" } })).status, 401);
   assert.deepEqual(await (await run(api + "/library", { headers })).json(), {
-    r2Enabled: true, items: [{ ...meta, videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, totalsTruncated: false, characters: [],
+    r2Enabled: true, items: [{ ...meta, archivedAt: Date.parse("2026-10-01T00:00:00Z"), videoBytes: 10 }], nextCursor: null, hasMore: false, totalCount: 1, totalVideoBytes: 10, totalsTruncated: false, characters: [],
   });
   const media = await run(mediaPath + "?download=1", { headers: { ...headers, Range: "bytes=0-1" } });
   assert.equal(media.status, 206);
@@ -659,6 +838,23 @@ test("Worker verifies user-supplied baseUrl + cardCode live and blocks SSRF", as
   assert.equal(body.cardSource, "local");
   assert.ok(body.presets.length > 0);
   assert.ok(!JSON.stringify(body).includes("valid-card"));
+});
+
+test("connection verification requires a live usable preset even when normal reads cached a fallback", async (t) => {
+  const ctx = makeContext();
+  const site = { H3_BASE_URL: "https://test-presets.example", H3_CARD_CODE: "preset-card" };
+  let presets = [];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ presets }));
+  const read = await worker.fetch(req(api + "/presets"), site, ctx);
+  assert.equal((await read.json()).source, "fallback");
+  for (const list of [[], [{ name: "unknown", family: "unrecognized" }],
+    [{ name: "standard", family: "direct", available: false }], [{ name: "up", family: "upscale" }]]) {
+    presets = list;
+    const res = await worker.fetch(req(api + "/config", jsonBody({ cardCode: site.H3_CARD_CODE })), site, ctx);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, "no_available_presets");
+    assert.equal(res.headers.get("Set-Cookie"), null);
+  }
 });
 
 test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after expiry, persist and delete", async (t) => {
@@ -728,6 +924,162 @@ test("H3 job routes create, poll with waitUntil, cancel, fall back to R2 after e
   assert.deepEqual((await (await run(api + "/library")).json()).items, []);
 });
 
+test("opaque job IDs survive submission, polling, cancellation, archival, playback and batch deletion", async (t) => {
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), { ...env, H3_MEDIA: bucket }, ctx);
+  const jobId = "0Az_9-xY";
+  const path = api + "/jobs/" + jobId;
+  let expired = false;
+  let responseId = jobId;
+  const deleted = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname } = new URL(url);
+    if (init.method === "DELETE") {
+      deleted.push(pathname.split("/").pop());
+      return new Response(null, { status: 204 });
+    }
+    if (expired) return new Response(null, { status: 404 });
+    if (pathname.endsWith("/jobs")) return Response.json({ job: { id: responseId, status: "pending" } });
+    if (pathname.endsWith("/" + jobId + "/cancel")) return Response.json({ job: { id: jobId, status: "cancelled" } });
+    if (pathname.endsWith("/" + jobId + "/video")) return new Response(bytes, { headers: { "Content-Type": "video/mp4" } });
+    assert.ok(pathname.endsWith("/" + jobId));
+    return Response.json({ job: { id: responseId, status: "done", has_video: true } });
+  });
+  const payload = jsonBody({ preset: portrait.name, prompt: "雨夜", characterName: "小雪" });
+  assert.equal((await (await run(api + "/jobs", payload)).json()).job?.id, jobId);
+  assert.equal((await (await run(path + "/cancel", jsonBody({}))).json()).job.status, "cancelled");
+  responseId = jobId.toLowerCase();
+  assert.equal((await run(path)).status, 502);
+  responseId = jobId;
+  assert.equal((await (await run(path)).json()).videoUrl, "/__h3/media/" + jobId + "?kind=video");
+  await Promise.all(ctx.pending);
+  expired = true;
+  assert.equal((await (await run(path)).json()).characterName, "小雪");
+  assert.equal((await (await run(path + "/persist", jsonBody({}))).json()).persisted, true);
+  assert.equal(await (await run("/__h3/media/" + jobId)).text(), "0123456789");
+  const batch = (ids) => run(api + "/jobs/batch-delete", jsonBody({ ids }));
+  for (const bad of ["x/y", "a.b", " ", "a".repeat(65), null, -1, 1.5]) {
+    assert.equal((await batch([jobId, bad])).status, 400);
+  }
+  assert.deepEqual(deleted, []);
+  assert.deepEqual((await (await batch([jobId, 42, "42", "0042"])).json()).deleted, [jobId, 42, "0042"]);
+  assert.deepEqual(deleted, [jobId, "42", "0042"]);
+  assert.equal((await run(path)).status, 404);
+});
+
+test("reused upstream IDs never mix two archives or target a newer job on delete", async (t) => {
+  const bucket = makeBucket();
+  const ctx = makeContext();
+  const run = (host, path, init) => worker.fetch(req(path, withAuth(init)), {
+    ...env, H3_BASE_URL: "https://" + host + ".example", H3_MEDIA: bucket,
+  }, ctx);
+  const created = new Set();
+  const deleted = [];
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests++;
+    const { hostname, pathname } = new URL(url);
+    if (pathname.endsWith("/jobs")) {
+      const key = init.headers["Idempotency-Key"];
+      const replayed = created.has(key);
+      created.add(key);
+      return Response.json({ job: { id, status: "pending" }, replayed });
+    }
+    assert.match(pathname, /\/jobs\/42(\/|$)/);
+    if (init.method === "DELETE") {
+      deleted.push(hostname);
+      return new Response(null, { status: 204 });
+    }
+    if (pathname.endsWith("/video")) return new Response(hostname, { headers: { "Content-Type": "video/mp4" } });
+    if (pathname.endsWith("/cancel")) return Response.json({ job: { id, status: "cancelled" } });
+    return Response.json({ job: { id, status: "done", prompt: hostname, has_video: true } });
+  });
+  const create = async (host, key) => {
+    const res = await run(host, api + "/jobs", jsonBody({ preset: portrait.name, characterName: key, idempotencyKey: encodeURIComponent(key) }));
+    assert.equal(res.status, 200);
+    return (await res.json()).job.id;
+  };
+  const getJob = async (host, key) => (await run(host, api + "/jobs/" + key)).json();
+  const video = async (key) => (await run("second", "/__h3/media/" + key)).text();
+  const first = await create("first", "青山");
+  assert.equal(first, id);
+  assert.equal((await run("second", api + "/jobs/" + first)).status, 409);
+  await getJob("first", first);
+  await Promise.all(ctx.pending);
+  const second = await create("second", "碧水");
+  assert.notEqual(String(second), String(first));
+  assert.equal(await create("second", "碧水"), second);
+  assert.equal((await run("first", api + "/jobs/" + second + "/cancel", jsonBody({}))).status, 409);
+  assert.equal((await (await run("second", api + "/jobs/" + second + "/cancel", jsonBody({}))).json()).job.id, second);
+  assert.equal(await video(second), "second.example");
+  const persisted = await (await run("second", api + "/jobs/" + second + "/persist", jsonBody({}))).json();
+  assert.equal(persisted.job.id, second);
+  assert.equal(persisted.characterName, "碧水");
+  const before = requests;
+  assert.equal((await getJob("second", first)).job.prompt, "first.example");
+  assert.equal((await getJob("first", second)).job.prompt, "second.example");
+  assert.equal(await video(first), "first.example");
+  assert.equal(await video(second), "second.example");
+  assert.equal(requests, before);
+  assert.equal((await run("second", api + "/jobs/" + first, { method: "DELETE" })).status, 200);
+  assert.deepEqual(deleted, []);
+  const third = await create("second", "山雨");
+  assert.notEqual(third, second);
+  assert.notEqual(String(third), String(first));
+  assert.equal(await create("second", "碧水"), second);
+  assert.equal((await getJob("second", third)).job.id, third);
+  await Promise.all(ctx.pending);
+  const batch = (ids) => run("second", api + "/jobs/batch-delete", jsonBody({ ids }));
+  assert.deepEqual((await (await batch([second])).json()).deleted, [second]);
+  assert.deepEqual(deleted, []);
+  assert.equal((await getJob("second", third)).characterName, "山雨");
+  assert.deepEqual((await (await batch([third])).json()).deleted, [third]);
+  assert.deepEqual(deleted, ["second.example"]);
+});
+
+test("legacy archives survive ID reuse, including concurrent creates with one idempotency key", async (t) => {
+  const bucket = makeBucket();
+  const legacy = await seedBucket(bucket);
+  const ctx = makeContext();
+  const run = (path, init) => worker.fetch(req(path, withAuth(init)), { ...env, H3_MEDIA: bucket }, ctx);
+  const upstream = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    upstream.push(init.method);
+    assert.ok(url.endsWith("/jobs"));
+    return Response.json({ job: { id, status: "pending" } });
+  });
+  const create = async () => (await (await run(api + "/jobs", jsonBody({
+    preset: portrait.name, prompt: "新任务", idempotencyKey: "same-submission",
+  }))).json()).job.id;
+  const [one, two] = await Promise.all([create(), create()]);
+  assert.equal(one, two);
+  assert.notEqual(String(one), String(id));
+  assert.equal((await (await run(api + "/jobs/" + id)).json()).job.prompt, legacy.prompt);
+  assert.equal((await run(api + "/jobs/" + id, { method: "DELETE" })).status, 200);
+  assert.deepEqual(upstream, ["POST", "POST"]);
+});
+
+test("mixed archives paginate by storage time even when the cursor entry is removed", async () => {
+  const bucket = makeBucket();
+  const list = async (params) => (await worker.fetch(req(api + "/library?" + params, withAuth()), { ...env, H3_MEDIA: bucket }, makeContext())).json();
+  const meta = await seedBucket(bucket);
+  for (const [key, time] of [["z", 10], ["0007", 30], ["90071992547409931", 20], ["A_B", 20], [42, 0]]) {
+    const saved = await bucket.put(r2MetaKey(key), JSON.stringify({ ...meta, h3JobId: key }));
+    saved.uploaded = new Date(time);
+  }
+  const page1 = await list("limit=2");
+  assert.deepEqual(page1.items.map((item) => item.h3JobId), ["0007", "A_B"]);
+  assert.equal(page1.totalCount, 5);
+  await bucket.delete(r2MetaKey("A_B"));
+  const page2 = await list("limit=2&cursor=" + page1.nextCursor);
+  assert.deepEqual(page2.items.map((item) => item.h3JobId), ["90071992547409931", "z"]);
+  const page3 = await list("limit=2&cursor=" + page2.nextCursor);
+  assert.deepEqual(page3.items.map((item) => item.h3JobId), [42]);
+  assert.equal(page3.items[0].videoBytes, bytes.length);
+  assert.equal(page3.hasMore, false);
+});
+
 test("H3 job persistence preserves a 10,500-character prompt in R2 and the library", async (t) => {
   const prompt = "镜".repeat(10_500);
   const bucket = makeBucket();
@@ -746,7 +1098,7 @@ test("H3 job persistence preserves a 10,500-character prompt in R2 and the libra
 
   const library = await run(api + "/library");
   assert.equal(library.status, 200);
-  assert.deepEqual((await library.json()).items, [meta]);
+  assert.deepEqual((await library.json()).items, [{ ...meta, archivedAt: Date.parse("2026-10-01T00:00:00Z") }]);
 });
 
 test("DELETE still cleans R2 archive cleanly when upstream H3 returns 401 (expired/changed card)", async (t) => {
@@ -1343,7 +1695,7 @@ test("R2 archive persists and restores full original generation parameters even 
   assert.deepEqual(lib.items[0].input.imageRoles, ["正面全身", "场景环境"]);
 });
 
-test("synced addon v2.1 supports official H3 base/six/cn protocols, NSFW tiers, refusal guard, official lint rules, recipes, and decoupled vision bible", async (t) => {
+test("addon supports official H3 base/six/cn protocols, NSFW tiers, refusal guard, official lint rules, recipes, and decoupled vision bible", async (t) => {
   const encoded = "data:image/jpeg;base64," + "C".repeat(512);
   const replies = [
     chatReply("integrated_multimodal_description: [Shot 1] At 00:00.000, warm lantern light hits wet planks. [Shot 2] At 00:05.500, the shot cuts to a slow Push In.\noverall_soundscape: Gentle rain patters on cedar planks.\nnon_diegetic_music: N/A"),

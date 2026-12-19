@@ -1,5 +1,5 @@
-import { fetchH3Media, H3ApiError, isMediaType, mediaContentType } from "./h3-client.ts";
-import type { Env, H3CreateJobPayload, H3UpstreamJob, LibraryPage, StoredJobImageMeta, StoredJobInput, StoredJobMeta } from "./types.ts";
+import { fetchH3Media, H3ApiError, isH3JobId, isMediaType, mediaContentType } from "./h3-client.ts";
+import type { Env, H3CreateJobPayload, H3JobId, H3UpstreamJob, LibraryPage, StoredJobImageMeta, StoredJobInput, StoredJobMeta } from "./types.ts";
 
 export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
 export const MAX_POSTER_BYTES = 16 * 1024 * 1024;
@@ -26,19 +26,19 @@ function serializeJobMeta(meta: StoredJobMeta): string {
   return json;
 }
 
-export function r2VideoKey(h3JobId: number): string {
+export function r2VideoKey(h3JobId: H3JobId): string {
   return `h3/jobs/${h3JobId}/video.mp4`;
 }
 
-export function r2PosterKey(h3JobId: number): string {
+export function r2PosterKey(h3JobId: H3JobId): string {
   return `h3/jobs/${h3JobId}/poster.webp`;
 }
 
-export function r2MetaKey(h3JobId: number): string {
+export function r2MetaKey(h3JobId: H3JobId): string {
   return `h3/jobs/${h3JobId}/meta.json`;
 }
 
-export function r2CtxKey(h3JobId: number): string {
+export function r2CtxKey(h3JobId: H3JobId): string {
   return `h3/jobs/${h3JobId}/ctx.json`;
 }
 
@@ -289,30 +289,36 @@ async function putMediaResponseToR2(
   await putStreamToR2Multipart(bucket, key, response.body, contentType, maxBytes);
 }
 
-export async function isJobDeletedFromR2(bucket: R2Bucket, h3JobId: number): Promise<boolean> {
+export async function isJobDeletedFromR2(bucket: R2Bucket, h3JobId: H3JobId): Promise<boolean> {
   return (await bucket.head(r2MetaKey(h3JobId)))?.customMetadata?.deleted === "1";
 }
 
-export async function isJobPersistedInR2(bucket: R2Bucket, h3JobId: number): Promise<boolean> {
+export async function isJobPersistedInR2(bucket: R2Bucket, h3JobId: H3JobId): Promise<boolean> {
   const [video, meta] = await Promise.all([bucket.head(r2VideoKey(h3JobId)), bucket.head(r2MetaKey(h3JobId))]);
   return Boolean(video?.size && meta && meta.customMetadata?.deleted !== "1");
 }
 
-export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: number): Promise<StoredJobMeta | null> {
+export async function readJobMetaFromR2(bucket: R2Bucket, h3JobId: H3JobId, rejectDeleted = false): Promise<StoredJobMeta | null> {
   const obj = await bucket.get(r2MetaKey(h3JobId));
   if (!obj || obj.customMetadata?.deleted === "1" || obj.size > MAX_META_BYTES) {
     await obj?.body.cancel();
+    if (rejectDeleted && obj?.customMetadata?.deleted === "1") throw new H3ApiError(404, "job_deleted", "任务已删除");
     return null;
   }
   try {
     const meta = await obj.json<StoredJobMeta>();
-    return meta?.h3JobId === h3JobId ? meta : null;
+    return isH3JobId(meta?.h3JobId) && String(meta.h3JobId) === String(h3JobId) ? meta : null;
   } catch {
     return null;
   }
 }
 
-async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: number): Promise<{ characterName?: string; input?: StoredJobInput } | null> {
+export async function readArchive(bucket: R2Bucket, id: H3JobId): Promise<StoredJobMeta | null> {
+  const meta = await readJobMetaFromR2(bucket, id, true);
+  return meta && (await bucket.head(r2VideoKey(id)))?.size ? meta : null;
+}
+
+async function readJobCtxFromR2(bucket: R2Bucket, h3JobId: H3JobId): Promise<{ characterName?: string; input?: StoredJobInput } | null> {
   const obj = await bucket.get(r2CtxKey(h3JobId));
   if (!obj || obj.size > 16384) {
     await obj?.body.cancel();
@@ -350,6 +356,7 @@ export async function persistH3JobToR2(
   job: Pick<H3UpstreamJob, "id" | "preset" | "workflow_id" | "prompt" | "width" | "height" | "seconds" | "sampler_steps" | "interpolate" | "has_poster" | "created_at">,
   extraCharacter = "",
   extraInput: unknown = null,
+  upstreamId: H3JobId = job.id,
 ): Promise<StoredJobMeta | null> {
   const bucket = env.H3_MEDIA;
   if (!bucket) return null;
@@ -364,7 +371,7 @@ export async function persistH3JobToR2(
     // Skip if video already exists in R2
     const existingVideo = await bucket.head(videoKey);
     if (!existingVideo?.size) {
-      const videoRes = await fetchH3Media(baseUrl, cardCode, job.id, "video", true);
+      const videoRes = await fetchH3Media(baseUrl, cardCode, upstreamId, "video", true);
       await putMediaResponseToR2(bucket, videoKey, videoRes, "video", MAX_VIDEO_BYTES);
     }
 
@@ -375,7 +382,7 @@ export async function persistH3JobToR2(
         hasSavedPoster = true;
       } else {
         try {
-          const posterRes = await fetchH3Media(baseUrl, cardCode, job.id, "poster");
+          const posterRes = await fetchH3Media(baseUrl, cardCode, upstreamId, "poster");
           await putMediaResponseToR2(bucket, posterKey, posterRes, "poster", MAX_POSTER_BYTES);
           hasSavedPoster = true;
         } catch {
@@ -428,25 +435,27 @@ export async function persistH3JobToR2(
   }
 }
 
-export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: number): Promise<void> {
+export async function deleteJobFromR2(bucket: R2Bucket, h3JobId: H3JobId, route?: Record<string, string>): Promise<void> {
   // A tombstone also prevents an in-flight auto-save from republishing a deleted job.
-  await bucket.put(r2MetaKey(h3JobId), "", { customMetadata: { deleted: "1" } });
+  await bucket.put(r2MetaKey(h3JobId), "", { customMetadata: { ...route, deleted: "1" } });
   await bucket.delete([r2VideoKey(h3JobId), r2PosterKey(h3JobId), r2CtxKey(h3JobId)]);
 }
 
 export async function listR2Library(
   bucket: R2Bucket,
-  options: { limit?: number; cursor?: number | null; character?: string; q?: string; redact?: (value: string) => string } = {},
+  options: { limit?: number; cursor?: string | null; character?: string; q?: string; redact?: (value: string) => string } = {},
 ): Promise<LibraryPage> {
   const limit = Math.min(30, Math.max(1, Number.isSafeInteger(options.limit) ? Number(options.limit) : 20));
-  const afterCursor = Number.isSafeInteger(options.cursor) && Number(options.cursor) > 0 ? Number(options.cursor) : null;
+  // R2 lists upload times with the object keys. A time + ID boundary survives deletion of the last seen entry.
+  const boundary = /^(\d{1,15})\.([A-Za-z0-9_-]{1,64})$/.exec(options.cursor || "");
+  const legacyCursor = /^[1-9]\d*$/.test(options.cursor || "") ? Number(options.cursor) : null;
   const characterFilter = cleanCharacterName(options.character || "");
   const query = String(options.q || "").trim().toLowerCase();
   const mask = options.redact ?? ((value: string) => value);
   let cursor: string | undefined;
   let totalsTruncated = false;
-  const ids: number[] = [];
-  const videoSizes = new Map<number, number>();
+  const archivedAt = new Map<string, number>();
+  const videoSizes = new Map<string, number>();
 
   for (let page = 0; page < 10; page++) {
     const listed = await bucket.list({
@@ -455,23 +464,26 @@ export async function listR2Library(
       limit: 1000,
     });
     for (const item of listed.objects) {
-      const m = /^h3\/jobs\/([1-9]\d*)\/(meta\.json|video\.mp4)$/.exec(item.key);
-      if (!m || !Number.isSafeInteger(Number(m[1]))) continue;
-      const id = Number(m[1]);
+      const m = /^h3\/jobs\/([^/]+)\/(meta\.json|video\.mp4)$/.exec(item.key);
+      if (!m || !isH3JobId(m[1])) continue;
+      const id = m[1];
       if (m[2] === "video.mp4") videoSizes.set(id, item.size);
-      else if (item.size > 0) ids.push(id);
+      else if (item.size > 0) archivedAt.set(id, item.uploaded?.getTime() || 0);
     }
     if (!listed.truncated || !listed.cursor) break;
     cursor = listed.cursor;
     if (page === 9) totalsTruncated = true;
   }
 
-  ids.sort((a, b) => b - a);
+  const newestFirst = (a: string, b: string, timeB = archivedAt.get(b)!) =>
+    timeB - archivedAt.get(a)! || (a < b ? 1 : a > b ? -1 : 0);
+  const ids = [...archivedAt.keys()].sort(newestFirst);
   const totalVideoBytes = ids.reduce((sum, id) => sum + (videoSizes.get(id) || 0), 0);
-  const eligible = afterCursor ? ids.filter((id) => id < afterCursor) : ids;
+  const eligible = boundary ? ids.filter((id) => newestFirst(id, boundary[2], Number(boundary[1])) > 0)
+    : legacyCursor ? ids.filter((id) => /^[1-9]\d*$/.test(id) && Number(id) < legacyCursor) : ids;
 
   let items: StoredJobMeta[];
-  let lastScannedId: number | null = null;
+  let lastScannedId: string | null = null;
   if (!characterFilter && !query) {
     const pageIds = eligible.slice(0, limit);
     const loaded = await runPool(pageIds, 6, (id) => readJobMetaFromR2(bucket, id));
@@ -497,8 +509,12 @@ export async function listR2Library(
       }
     }
   }
-  const hasMore = Boolean(lastScannedId && eligible.some((id) => id < lastScannedId!));
-  const enriched = items.map((meta) => ({ ...meta, videoBytes: videoSizes.get(meta.h3JobId) ?? meta.videoBytes ?? null }));
+  const hasMore = Boolean(lastScannedId && eligible.at(-1) !== lastScannedId);
+  const enriched = items.map((meta) => ({
+    ...meta,
+    archivedAt: archivedAt.get(String(meta.h3JobId))!,
+    videoBytes: videoSizes.get(String(meta.h3JobId)) ?? meta.videoBytes ?? null,
+  }));
   const characters = [...new Set(enriched.map((meta) => cleanCharacterName(meta.characterName || "")).filter(Boolean))].sort();
   return {
     items: enriched,
@@ -507,14 +523,14 @@ export async function listR2Library(
     totalsTruncated,
     characters,
     hasMore,
-    nextCursor: hasMore ? lastScannedId : null,
+    nextCursor: hasMore && lastScannedId ? archivedAt.get(lastScannedId) + "." + lastScannedId : null,
   };
 }
 
 export async function serveR2Media(
   request: Request,
   bucket: R2Bucket,
-  h3JobId: number,
+  h3JobId: H3JobId,
   kind: "video" | "poster",
   download: boolean,
 ): Promise<Response | null> {
