@@ -382,6 +382,9 @@
 :host([data-standalone]) header {
   padding: 12px 20px;
 }
+:host([data-standalone]) .tabs-bar {
+  padding-inline: 20px;
+}
 :host([data-standalone]) #studio .card,
 :host([data-standalone]) #compose .card {
   padding: 15px 16px;
@@ -401,6 +404,9 @@
     padding: 16px 28px var(--body-pad-b);
   }
   :host([data-standalone]) header {
+    padding-inline: 28px;
+  }
+  :host([data-standalone]) .tabs-bar {
     padding-inline: 28px;
   }
   :host([data-standalone]) .film-topbar {
@@ -442,6 +448,9 @@
   :host([data-standalone]) header {
     padding-inline: 32px;
   }
+  :host([data-standalone]) .tabs-bar {
+    padding-inline: 32px;
+  }
   :host([data-standalone]) #film-editor {
     grid-template-columns: minmax(0, 1.38fr) minmax(320px, 0.92fr);
     gap: 16px;
@@ -449,7 +458,7 @@
   }
   :host([data-standalone]) #film-summary {
     position: sticky;
-    top: 58px;
+    top: 0;
   }
   :host([data-standalone]) #film-project {
     grid-template-columns: minmax(320px, 0.92fr) minmax(0, 1.38fr);
@@ -458,7 +467,7 @@
   }
   :host([data-standalone]) .film-overview-col {
     position: sticky;
-    top: 58px;
+    top: 0;
   }
   :host([data-standalone]) #job-form {
     grid-template-columns: minmax(0, 1.38fr) minmax(300px, 0.92fr);
@@ -467,7 +476,7 @@
   }
   :host([data-standalone]) .compose-side {
     position: sticky;
-    top: 58px;
+    top: 0;
   }
   :host([data-standalone]) .compose-sticky-bar {
     grid-column: 1 / -1;

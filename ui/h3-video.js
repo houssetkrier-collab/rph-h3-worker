@@ -158,20 +158,20 @@
       flex-direction: column;
       gap: 12px;
     }
+    .tabs-bar {
+      flex: none;
+      padding: 8px max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
     .tabs {
-      position: sticky;
-      top: 0;
-      z-index: 6;
       display: grid;
       grid-template-columns: repeat(3,minmax(0,1fr));
       gap: 4px;
       padding: 4px;
       border-radius: 12px;
-      background: color-mix(in srgb, var(--surface-2) 88%, transparent);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
+      background: var(--surface-2);
       border: 1px solid var(--line);
-      box-shadow: 0 4px 14px -10px rgba(15, 23, 42, 0.25);
     }
     .tabs button {
       min-height: 38px;
@@ -600,6 +600,7 @@
         border-right: 0;
       }
       header { padding-inline: 18px; }
+      .tabs-bar { padding-inline: 18px; }
       .body { padding-inline: 18px; }
     }
     @media (min-width: 1024px) {
@@ -626,6 +627,13 @@
         </div>
         <button class="close" type="button" aria-label="关闭">×</button>
       </header>
+      <div class="tabs-bar" id="tabs-bar" hidden>
+        <div class="tabs" role="tablist" aria-label="H3 视频工作台">
+          <button id="compose-tab" type="button" role="tab" aria-controls="compose" aria-selected="true">创作</button>
+          <button id="studio-tab" type="button" role="tab" aria-controls="studio" aria-selected="false" tabindex="-1">长片</button>
+          <button id="library-tab" type="button" role="tab" aria-controls="library" aria-selected="false" tabindex="-1">成片 <span class="tab-badge" id="tab-badge" hidden></span></button>
+        </div>
+      </div>
       <div class="body">
         <p class="hint" id="loading" role="status">正在连接 H3 服务…</p>
         <button class="btn" id="retry" type="button" hidden>重试连接</button>
@@ -637,11 +645,6 @@
           <button class="btn primary full" type="submit">解锁</button>
         </form>
         <div id="workspace" hidden>
-          <div class="tabs" role="tablist" aria-label="H3 视频工作台">
-            <button id="compose-tab" type="button" role="tab" aria-controls="compose" aria-selected="true">创作</button>
-            <button id="studio-tab" type="button" role="tab" aria-controls="studio" aria-selected="false" tabindex="-1">长片</button>
-            <button id="library-tab" type="button" role="tab" aria-controls="library" aria-selected="false" tabindex="-1">成片 <span class="tab-badge" id="tab-badge" hidden></span></button>
-          </div>
           <p class="notice" id="notice" role="status" aria-live="polite" hidden></p>
           <!-- STUDIO_HTML -->
 
@@ -1674,7 +1677,9 @@
     $("#loading").hidden = Boolean(status);
     $("#retry").hidden = true;
     unlockForm.hidden = !needsUnlock;
-    $("#workspace").hidden = !status || needsUnlock;
+    const hideWorkspace = !status || needsUnlock;
+    $("#workspace").hidden = hideWorkspace;
+    $("#tabs-bar").hidden = hideWorkspace;
     renderConnBox();
     renderComposer();
     syncPresetToggleUi();
