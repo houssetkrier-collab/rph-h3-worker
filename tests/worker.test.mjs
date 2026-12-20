@@ -1896,3 +1896,44 @@ test("studio keeps key while typing URL from scratch, clears on host switch, use
   assert.equal(capturedBody.vertical, false);
   assert.equal($("#unlock").hidden, false);
 });
+
+test("standalone addon reads full Vue chatHistory across offscreen-collapsed rows and ignores SVG defaultAvatar", async (t) => {
+  const defaultSvgAvatar = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48cmVjdCB3aWR0aD0iMTAwIiBoZWlnaHQ9IjEwMCIgZmlsbD0iI2U1ZTdlYiIvPjwvc3ZnPg==";
+  const html = [
+    '<div id="app">',
+    '  <div data-chat-index="0"><div style="height: 180px"></div></div>',
+    '  <div data-chat-index="1"><div style="height: 180px"></div></div>',
+    '  <div id="m2" data-chat-index="2">' + message('<div class="markdown-body">雨落在窗台。</div>', { avatar: '<img class="msg-avatar" src="' + defaultSvgAvatar + '">' }) + '</div>',
+    '</div>'
+  ].join("");
+  const { ui, clickMessage } = await openAddon(t, {
+    html,
+    setup(window) {
+      const appRoot = window.document.getElementById("app");
+      appRoot.__vue_app__ = {
+        _instance: {
+          proxy: {
+            currentCharacter: { uuid: "char-1", name: "林雾", description: "黑发长风衣" },
+            currentCharacterAvatar: defaultSvgAvatar,
+            currentStoryBranch: { id: "main" },
+            user: { name: "阿远", avatar: defaultSvgAvatar },
+            worldInfo: [{ constant: true, content: "雨夜旧城" }],
+            chatHistory: [
+              { role: "user", isSelf: true, content: "第一句已被虚拟化折叠" },
+              { role: "assistant", content: "第二句同样被折叠在离屏占位里" },
+              { role: "assistant", content: "雨落在窗台。" }
+            ]
+          }
+        }
+      };
+    },
+    fetchChat: async () => chatReply("ok")
+  });
+  clickMessage("#m2");
+  await settleAddon();
+  // SVG defaultAvatar placeholder must be skipped instead of attached as @图片1.
+  assert.equal(ui.querySelectorAll("#refs .ref-card").length, 0);
+  // Dialogue picker must include all 3 turns from Vue chatHistory despite rows 0 & 1 being collapsed offscreen.
+  const indexes = Array.from(ui.querySelectorAll("#dlg-list input[data-dlg-index]"), (el) => Number(el.dataset.dlgIndex));
+  assert.deepEqual(indexes, [0, 1, 2]);
+});

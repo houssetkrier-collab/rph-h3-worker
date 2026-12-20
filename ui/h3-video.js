@@ -1370,12 +1370,147 @@
     } catch { return null; }
   }
 
+  function unwrapVueValue(raw) {
+    return raw && typeof raw === "object" && "value" in raw ? raw.value : raw;
+  }
+
+  function summarizeStandaloneCharacter(char) {
+    if (!char || typeof char !== "object") return "";
+    const fields = [
+      ["外貌/设定", char.description],
+      ["性格", char.personality],
+      ["场景背景", char.scenario]
+    ];
+    const parts = [];
+    for (const [label, raw] of fields) {
+      const text = String(raw || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (text) parts.push(label + "：" + text.slice(0, 500));
+    }
+    return parts.join("\n").slice(0, 1400);
+  }
+
+  function readStandaloneVueWorldInfo(vue, contextText = "") {
+    const list = unwrapVueValue(vue?.worldInfo);
+    if (!Array.isArray(list)) return "";
+    const clean = (raw) => String(raw || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const context = String(contextText || "").toLowerCase();
+    const constant = [], matched = [], remaining = [];
+    for (const item of list) {
+      if (!item || item.enabled === false) continue;
+      const content = clean(item.content), comment = clean(item.comment);
+      if (!content) continue;
+      const entry = (comment ? comment + "：" : "") + content;
+      if (item.constant === true) constant.push(entry);
+      else {
+        const keys = item.keys ?? item.key ?? item.keywords;
+        const keywords = (Array.isArray(keys) ? keys : typeof keys === "string" ? keys.split(/[,，;\n]/) : [])
+          .filter((key) => typeof key === "string").map((key) => key.trim().toLowerCase()).filter(Boolean);
+        if (!context || !keywords.length) remaining.push(entry);
+        else if (keywords.some((key) => context.includes(key))) matched.push(entry);
+      }
+    }
+    return constant.concat(matched, remaining).join("\n");
+  }
+
+  function readStandaloneVueProfile(vue) {
+    const char = unwrapVueValue(vue?.currentCharacter);
+    if (!char || typeof char !== "object") return null;
+    const rawAvatar = String(unwrapVueValue(vue?.currentCharacterAvatar) || char.avatar || "").trim();
+    return {
+      id: String(char.uuid || ""),
+      name: String(char.name || "").trim(),
+      avatar: /^data:image\/svg\+xml\b/i.test(rawAvatar) ? "" : rawAvatar,
+      appearance: summarizeStandaloneCharacter(char)
+    };
+  }
+
+  function readStandaloneVueUser(vue) {
+    const u = unwrapVueValue(vue?.user);
+    if (!u || typeof u !== "object") return null;
+    const rawName = String(u.name || "").trim();
+    const name = rawName && !rawName.includes("请前往设置自定义") ? rawName : "";
+    const rawAvatar = String(u.avatar || "").trim();
+    return {
+      name,
+      description: String(u.description || "").replace(/\s+/g, " ").trim().slice(0, 260),
+      avatar: /^data:image\/svg\+xml\b/i.test(rawAvatar) ? "" : rawAvatar,
+      person: String(u.person || "second")
+    };
+  }
+
+  function readStandaloneVueHistory(anchorIndex = null, limit = 30, beforeIndex = null) {
+    const vue = readLiveStandaloneVue();
+    const rawHistory = unwrapVueValue(vue?.chatHistory);
+    if (!Array.isArray(rawHistory)) return null;
+    const character = readStandaloneVueProfile(vue);
+    const user = readStandaloneVueUser(vue);
+    const worldInfo = readStandaloneVueWorldInfo(vue);
+    const branchId = String(unwrapVueValue(vue?.currentStoryBranch)?.id || "");
+    if (!rawHistory.length) return { character, user, worldInfo, branchId, messages: [], total: 0, hasEarlier: false };
+    const all = [];
+    for (let i = 0; i < rawHistory.length; i++) {
+      const item = rawHistory[i];
+      if (!item || item.role === "system" || !String(item.content || "").trim()) continue;
+      const isSelf = Boolean(item.isSelf || item.role === "user");
+      all.push({
+        index: i,
+        role: isSelf ? "user" : "assistant",
+        isSelf,
+        speaker: isSelf ? (user?.name || "用户") : (character?.name || "角色"),
+        content: String(item.content || "")
+      });
+    }
+    const cap = Math.max(1, Math.min(60, Number.isInteger(limit) ? limit : 30));
+    let slice, hasEarlier;
+    if (Number.isInteger(beforeIndex)) {
+      const older = all.filter((m) => m.index < beforeIndex);
+      slice = older.slice(-cap);
+      hasEarlier = older.length > cap;
+    } else {
+      const pos = Number.isInteger(anchorIndex) ? all.findIndex((m) => m.index === anchorIndex) : -1;
+      if (pos >= 0) {
+        const after = Math.min(all.length - 1 - pos, Math.floor(cap / 4));
+        const end = pos + after + 1;
+        const start = Math.max(0, end - cap);
+        slice = all.slice(start, end);
+        hasEarlier = start > 0;
+      } else {
+        slice = all.slice(-cap);
+        hasEarlier = all.length > cap;
+      }
+    }
+    return { character, user, worldInfo, branchId, messages: slice, total: all.length, hasEarlier };
+  }
+
+  function readStandaloneVueScene(messageIndex) {
+    const vue = readLiveStandaloneVue();
+    const rawHistory = unwrapVueValue(vue?.chatHistory);
+    if (!Array.isArray(rawHistory) || !Number.isInteger(messageIndex) || !rawHistory[messageIndex]) return null;
+    const character = readStandaloneVueProfile(vue);
+    const user = readStandaloneVueUser(vue);
+    const entryOf = (msg) => ({
+      role: msg.isSelf || msg.role === "user" ? "user" : "assistant",
+      isSelf: Boolean(msg.isSelf || msg.role === "user"),
+      speaker: msg.isSelf || msg.role === "user" ? (user?.name || "用户") : (character?.name || "角色"),
+      content: String(msg.content || "")
+    });
+    const preceding = [];
+    for (let i = messageIndex - 1; i >= 0 && preceding.length < 2; i--) {
+      const item = rawHistory[i];
+      if (!item || item.role === "system" || !String(item.content || "").trim()) continue;
+      preceding.unshift(entryOf(item));
+    }
+    return { character, user, current: entryOf(rawHistory[messageIndex]), preceding };
+  }
+
   function currentCharacter() {
     try {
       const char = typeof RPHubExternal !== "undefined" ? RPHubExternal?.h3Context?.character?.() : null;
       if (char?.name) return char;
-      const liveChar = readLiveStandaloneVue()?.currentCharacter;
-      return (liveChar?.value ?? liveChar) || null;
+      const vue = readLiveStandaloneVue();
+      const profile = readStandaloneVueProfile(vue);
+      if (profile?.name) return profile;
+      return unwrapVueValue(vue?.currentCharacter) || null;
     } catch { return null; }
   }
 
@@ -3071,7 +3206,7 @@
     const targetText = storyText || cleanRpText(draftNote);
     const context = window.RPHubExternal?.h3Context;
     if (includeWorld.checked) {
-      const world = context?.worldInfo?.(targetText) ?? storyContext?.worldInfo;
+      const world = context?.worldInfo?.(targetText) ?? (readStandaloneVueWorldInfo(readLiveStandaloneVue(), targetText) || storyContext?.worldInfo);
       if (world?.trim()) lines.push("", "<世界观与设定摘要>", world);
     }
     const presetItems = includePresets.checked ? readRpPresetItems(context) : [];
@@ -4985,6 +5120,7 @@
     if (!source) return null;
     try {
       const url = new URL(source, location.href);
+      if (url.protocol === "data:" && /^data:image\/svg\+xml\b/i.test(url.href)) return null;
       return url.protocol === "data:" || url.protocol === "blob:" || url.protocol === "https:" || url.origin === location.origin
         ? { url: url.href, role, label: role }
         : null;
@@ -5041,7 +5177,7 @@
 
   function loadDialogueHistory(anchorIndex, beforeIndex = null, refreshLive = false) {
     const api = window.RPHubExternal?.h3Context;
-    const history = api?.history?.(anchorIndex, 30, beforeIndex);
+    const history = api?.history?.(anchorIndex, 30, beforeIndex) || readStandaloneVueHistory(anchorIndex, 30, beforeIndex);
     const liveChar = history?.character ?? currentCharacter();
     const nextKey = String(liveChar?.id || liveChar?.uuid || liveChar?.name || "").trim();
     const nextBranchKey = nextKey + "::" + (history?.branchId || "");
@@ -5225,9 +5361,9 @@
 
     const anchorIndex = messageIndex(scope, a.row, [...document.querySelectorAll(a.msgShell)].indexOf(scope));
     const api = window.RPHubExternal?.h3Context;
-    const vueScene = api?.scene?.(anchorIndex);
+    const vueScene = api?.scene?.(anchorIndex) || readStandaloneVueScene(anchorIndex);
     const character = vueScene?.character ?? currentCharacter();
-    const user = vueScene?.user ?? api?.user?.();
+    const user = vueScene?.user ?? api?.user?.() ?? readStandaloneVueUser(readLiveStandaloneVue());
 
     const charAvatar = domAvatar || normalizeImageUrl(character?.avatar, "人物外观");
     const userAvatar = normalizeImageUrl(user?.avatar, "人物外观");
